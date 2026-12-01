@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -625,14 +626,15 @@ func environmentID(repository string, pullRequest int, commitSHA string) (string
 	return strings.Trim(base, "-") + "-" + hex.EncodeToString(random), nil
 }
 
-// previewSchemaName keeps the random ID suffix when truncating to PostgreSQL's 63-byte
-// identifier limit, so long repository names cannot map two environments to one schema.
+// previewSchemaName fits PostgreSQL's 63-byte identifier limit; truncated names end in a
+// hash of the full ID so environments that share a long prefix cannot share a schema.
 func previewSchemaName(id string) string {
 	name := strings.ReplaceAll("preview_"+id, "-", "_")
 	if len(name) <= 63 {
 		return name
 	}
-	suffix := name[strings.LastIndex(name, "_"):]
+	sum := sha256.Sum256([]byte(id))
+	suffix := "_" + hex.EncodeToString(sum[:])[:12]
 	return strings.TrimRight(name[:63-len(suffix)], "_") + suffix
 }
 

@@ -240,8 +240,11 @@ func TestPreviewSchemaNameKeepsUniqueSuffix(t *testing.T) {
 	if first == second {
 		t.Fatalf("schemas collide: %s", first)
 	}
-	for name, suffix := range map[string]string{first: "_1ffd", second: "_46fb"} {
-		if len(name) > 63 || !strings.HasSuffix(name, suffix) || strings.Contains(name, "-") {
+	if third := previewSchemaName(long + "x-1ffd"); third == first {
+		t.Fatalf("schemas collide when IDs differ only in truncated characters: %s", first)
+	}
+	for _, name := range []string{first, second} {
+		if len(name) > 63 || strings.Contains(name, "-") {
 			t.Fatalf("invalid schema name %q", name)
 		}
 	}
