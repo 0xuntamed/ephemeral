@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -245,5 +246,49 @@ func TestPreviewSchemaNameKeepsUniqueSuffix(t *testing.T) {
 	}
 	if got := previewSchemaName("billing-api-pr-127-a81f2aa-1ffd"); got != "preview_billing_api_pr_127_a81f2aa_1ffd" {
 		t.Fatalf("short schema name = %q", got)
+	}
+}
+
+func TestRoutingPriorityProbesPastLiveCollisions(t *testing.T) {
+	first, err := routingPriority("acme/billing-api:1:abc", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := routingPriority("acme/billing-api:1:abc", map[int]bool{first: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second == first || second < minRoutingPriority || second >= minRoutingPriority+routingPriorityRange {
+		t.Fatalf("priority after collision = %d, first = %d", second, first)
+	}
+}
+
+func TestConcurrentCreatesRespectCapacityAndUniquePriorities(t *testing.T) {
+	service := newTestService(t)
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	for pr := 1; pr <= 12; pr++ {
+		wg.Add(1)
+		go func(pr int) {
+			defer wg.Done()
+			input := validCreateInput()
+			input.PullRequest = pr
+			_, _, _ = service.Create(ctx, input)
+		}(pr)
+	}
+	wg.Wait()
+	items, err := service.List(ctx, store.Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 3 {
+		t.Fatalf("created %d environments, want the owner quota of 3", len(items))
+	}
+	seen := map[int]bool{}
+	for _, item := range items {
+		if seen[item.RoutingPriority] {
+			t.Fatalf("duplicate routing priority %d", item.RoutingPriority)
+		}
+		seen[item.RoutingPriority] = true
 	}
 }

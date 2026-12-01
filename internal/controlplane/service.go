@@ -151,9 +151,6 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (*environment.E
 			return nil, false, err
 		}
 	}
-	if err := s.config.Policy.ValidateCapacity(existing, input.Owner, input.Repository); err != nil {
-		return nil, false, fmt.Errorf("%w: %v", ErrInvalidInput, err)
-	}
 	now := s.now().UTC()
 	id, err := environmentID(input.Repository, input.PullRequest, input.CommitSHA)
 	if err != nil {
@@ -169,13 +166,13 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (*environment.E
 		Owner: input.Owner, Image: input.Image, Status: environment.StatusRequested,
 		DesiredState: environment.DesiredReady, StatusMessage: "Environment request accepted",
 		TerraformWorkspace: id, DatabaseSchema: databaseSchema,
-		RoutingPriority: routingPriority(input.IdempotencyKey), Resources: input.Resources,
+		Resources:           input.Resources,
 		CloudResources:      make([]environment.CloudResource, 0),
 		EstimatedHourlyCost: estimateHourlyCost(input.Resources), CreatedAt: now,
 		UpdatedAt: now, ExpiresAt: now.Add(input.TTL), NextAttemptAt: now,
 	}
 	item.AddEvent(item.Status, item.StatusMessage, now)
-	saved, created, err := s.store.Create(ctx, item)
+	saved, created, err := s.store.Create(ctx, item, s.admit)
 	if err != nil {
 		return nil, false, err
 	}
@@ -617,10 +614,40 @@ func sanitizeSlug(value string) string {
 	return strings.Trim(b.String(), "-")
 }
 
-func routingPriority(key string) int {
+// admit enforces capacity and assigns a listener priority that no live environment holds;
+// the store runs it atomically with the insert.
+func (s *Service) admit(active []*environment.Environment, candidate *environment.Environment) error {
+	if err := s.config.Policy.ValidateCapacity(active, candidate.Owner, candidate.Repository); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	used := make(map[int]bool, len(active))
+	for _, item := range active {
+		used[item.RoutingPriority] = true
+	}
+	priority, err := routingPriority(candidate.IdempotencyKey, used)
+	if err != nil {
+		return err
+	}
+	candidate.RoutingPriority = priority
+	return nil
+}
+
+const (
+	minRoutingPriority   = 1000
+	routingPriorityRange = 48000
+)
+
+func routingPriority(key string, used map[int]bool) (int, error) {
 	hash := fnv.New32a()
 	_, _ = hash.Write([]byte(key))
-	return 1000 + int(hash.Sum32()%48000)
+	start := int(hash.Sum32() % routingPriorityRange)
+	for offset := 0; offset < routingPriorityRange; offset++ {
+		priority := minRoutingPriority + (start+offset)%routingPriorityRange
+		if !used[priority] {
+			return priority, nil
+		}
+	}
+	return 0, fmt.Errorf("%w: no free listener rule priority", ErrInvalidInput)
 }
 
 func estimateHourlyCost(resources environment.Resources) float64 {

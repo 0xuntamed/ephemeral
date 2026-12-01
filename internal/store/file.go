@@ -102,7 +102,7 @@ func replaceFile(tmp, destination string) error {
 	return os.Remove(tmp)
 }
 
-func (s *FileStore) Create(_ context.Context, candidate *environment.Environment) (*environment.Environment, bool, error) {
+func (s *FileStore) Create(_ context.Context, candidate *environment.Environment, admit Admit) (*environment.Environment, bool, error) {
 	if err := candidate.Validate(); err != nil {
 		return nil, false, err
 	}
@@ -110,6 +110,21 @@ func (s *FileStore) Create(_ context.Context, candidate *environment.Environment
 	defer s.mu.Unlock()
 	if id, ok := s.byKey[candidate.IdempotencyKey]; ok {
 		return s.items[id].Clone(), false, nil
+	}
+	if admit != nil {
+		active := make([]*environment.Environment, 0, len(s.items))
+		for _, item := range s.items {
+			if !isTerminal(item.Status) {
+				active = append(active, item.Clone())
+			}
+		}
+		candidate = candidate.Clone()
+		if err := admit(active, candidate); err != nil {
+			return nil, false, err
+		}
+		if err := candidate.Validate(); err != nil {
+			return nil, false, err
+		}
 	}
 	if _, ok := s.items[candidate.ID]; ok {
 		return nil, false, ErrConflict
