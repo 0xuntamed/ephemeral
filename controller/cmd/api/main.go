@@ -41,7 +41,7 @@ func main() {
 	server := &http.Server{
 		Addr: cfg.ListenAddress, Handler: httpapi.New(service, httpapi.Options{APIKey: cfg.APIKey, AllowedOrigins: cfg.CORSAllowedOrigins, DemoPreviews: cfg.Provider == "demo"}, logger),
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
-		WriteTimeout: 30 * time.Minute, IdleTimeout: 60 * time.Second,
+		WriteTimeout: time.Minute, IdleTimeout: 60 * time.Second,
 	}
 	go func() {
 		logger.Info("api listening", "address", cfg.ListenAddress, "provider", cfg.Provider)
