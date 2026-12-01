@@ -495,6 +495,9 @@ func (s *Service) processProvision(parent context.Context, id string) error {
 // supersedeOlder retires previews of earlier commits on the same pull request once the
 // newer one is ready, so reviewers keep a working preview while the replacement rolls out.
 func (s *Service) supersedeOlder(ctx context.Context, ready *environment.Environment) {
+	if ready.DesiredState != environment.DesiredReady {
+		return
+	}
 	items, err := s.store.List(ctx, store.Filter{Repository: ready.Repository})
 	if err != nil {
 		s.logger.Error("list superseded environments", "environment_id", ready.ID, "error", err)

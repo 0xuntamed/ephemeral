@@ -381,3 +381,32 @@ func TestFailedProvisionRetriesWithBackoff(t *testing.T) {
 		_ = repository.Close()
 	}
 }
+
+func TestDestroyedReplacementDoesNotSupersedeOlderPreview(t *testing.T) {
+	service := newTestService(t)
+	ctx := context.Background()
+	old, _, err := service.Create(ctx, validCreateInput())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.ProcessOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	input := validCreateInput()
+	input.CommitSHA = "b92e3bb"
+	replacement, _, err := service.Create(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.RequestDestroy(ctx, replacement.ID, "cancelled"); err != nil {
+		t.Fatal(err)
+	}
+	ready, err := service.Get(ctx, replacement.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.supersedeOlder(ctx, ready)
+	if got, _ := service.Get(ctx, old.ID); got.DesiredState != environment.DesiredReady {
+		t.Fatalf("older preview desired state = %s", got.DesiredState)
+	}
+}
