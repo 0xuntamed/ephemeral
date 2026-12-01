@@ -1,6 +1,7 @@
 package controlplane
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -122,13 +123,13 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (*environment.E
 		input.TTL = s.config.Policy.DefaultTTL
 	}
 	if input.Resources.CPU == 0 {
-		input.Resources.CPU = 512
+		input.Resources.CPU = cmp.Or(s.config.Policy.DefaultCPU, 512)
 	}
 	if input.Resources.Memory == 0 {
-		input.Resources.Memory = 1024
+		input.Resources.Memory = cmp.Or(s.config.Policy.DefaultMemory, 1024)
 	}
 	if input.Resources.DatabaseMode == "" {
-		input.Resources.DatabaseMode = environment.DatabaseSharedSchema
+		input.Resources.DatabaseMode = cmp.Or(s.config.Policy.DefaultDatabaseMode, environment.DatabaseSharedSchema)
 	}
 	if err := s.config.Policy.ValidateRequest(input.TTL, input.Resources); err != nil {
 		return nil, false, fmt.Errorf("%w: %v", ErrInvalidInput, err)

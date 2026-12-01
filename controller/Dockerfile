@@ -13,5 +13,7 @@ WORKDIR /app
 COPY --from=build /out/ephemeral-api /usr/local/bin/ephemeral-api
 COPY --from=build /out/ephemeral-worker /usr/local/bin/ephemeral-worker
 COPY terraform ./terraform
+COPY policies ./policies
+ENV POLICY_FILE=/app/policies/environment-policy.yaml
 RUN mkdir -p /app/data /app/terraform/runtime-data
 ENTRYPOINT ["/usr/local/bin/ephemeral-api"]

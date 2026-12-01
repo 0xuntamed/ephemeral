@@ -125,7 +125,9 @@ The included platform Terraform is a cost-conscious reference baseline: Fargate 
 | `PREVIEW_DATABASE_URL` | empty | Shared application PostgreSQL used for isolated schemas |
 | `PROVIDER` | `demo` | `demo` or `terraform` |
 | `PREVIEW_DOMAIN` | `preview.localhost` | Production wildcard preview domain |
+| `POLICY_FILE` | empty (`/app/policies/environment-policy.yaml` in the image) | YAML policy whose values replace the built-in defaults below; environment variables override it |
 | `DEFAULT_TTL` / `MAX_TTL` | `6h` / `24h` | Lifecycle policy |
+| `DEFAULT_CPU` / `DEFAULT_MEMORY` / `DEFAULT_DATABASE_MODE` | `512` / `1024` / `shared-schema` | Resources for requests that omit them |
 | `MAX_ENVIRONMENTS_PER_USER` | `3` | Active environment quota per owner |
 | `MAX_ENVIRONMENTS_PER_REPO` | `10` | Active environment quota per repository |
 | `WORKER_CONCURRENCY` | `4` | Parallel lifecycle operations |

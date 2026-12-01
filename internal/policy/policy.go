@@ -12,6 +12,9 @@ type Policy struct {
 	MaxTTL                 time.Duration
 	MaxCPU                 int
 	MaxMemory              int
+	DefaultCPU             int
+	DefaultMemory          int
+	DefaultDatabaseMode    environment.DatabaseMode
 	MaxEnvironmentsPerUser int
 	MaxEnvironmentsPerRepo int
 }
