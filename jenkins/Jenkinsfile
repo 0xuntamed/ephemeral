@@ -71,14 +71,16 @@ pipeline {
           string(credentialsId: 'github-token', variable: 'GITHUB_TOKEN')
         ]) {
           script {
-            // Only a build that contains the pull request head may retire older previews;
-            // rebuilding an old commit (or failing to read the head) keeps them running.
+            // A build retires older previews unless it provably does not contain the pull request
+            // head (a rebuild of an old commit). If the head cannot be read, keep replacing so
+            // retained previews cannot fill the quota.
             env.SUPERSEDE_PREVIOUS = (sh(returnStatus: true, script: '''
               head_sha=$(curl --fail --silent --show-error \
                 -H "Authorization: Bearer $GITHUB_TOKEN" \
                 -H "Accept: application/vnd.github+json" \
-                "$GITHUB_API_URL/repos/$REPOSITORY/pulls/$CHANGE_ID" | jq -r .head.sha)
-              git merge-base --is-ancestor "$head_sha" HEAD
+                "$GITHUB_API_URL/repos/$REPOSITORY/pulls/$CHANGE_ID" | jq -r '.head.sha // empty')
+              [ -n "$head_sha" ] || exit 0
+              git merge-base --is-ancestor "$head_sha" HEAD 2>/dev/null
             ''') == 0).toString()
           }
           writeJSON file: 'environment-request.json', json: [
