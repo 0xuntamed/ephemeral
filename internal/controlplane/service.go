@@ -155,10 +155,7 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (*environment.E
 	}
 	databaseSchema := ""
 	if input.Resources.DatabaseMode == environment.DatabaseSharedSchema {
-		databaseSchema = strings.ReplaceAll("preview_"+id, "-", "_")
-		if len(databaseSchema) > 63 {
-			databaseSchema = strings.TrimRight(databaseSchema[:63], "_")
-		}
+		databaseSchema = previewSchemaName(id)
 	}
 	item := &environment.Environment{
 		ID: id, IdempotencyKey: input.IdempotencyKey, Repository: input.Repository,
@@ -545,6 +542,17 @@ func environmentID(repository string, pullRequest int, commitSHA string) (string
 		return "", fmt.Errorf("generate environment id: %w", err)
 	}
 	return strings.Trim(base, "-") + "-" + hex.EncodeToString(random), nil
+}
+
+// previewSchemaName keeps the random ID suffix when truncating to PostgreSQL's 63-byte
+// identifier limit, so long repository names cannot map two environments to one schema.
+func previewSchemaName(id string) string {
+	name := strings.ReplaceAll("preview_"+id, "-", "_")
+	if len(name) <= 63 {
+		return name
+	}
+	suffix := name[strings.LastIndex(name, "_"):]
+	return strings.TrimRight(name[:63-len(suffix)], "_") + suffix
 }
 
 func sanitizeSlug(value string) string {

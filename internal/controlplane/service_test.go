@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -228,5 +229,21 @@ func validCreateInput() CreateInput {
 		Repository: "acme/billing-api", Branch: "feature/checkout",
 		CommitSHA: "a81f2aa", PullRequest: 127, Owner: "bilal",
 		Resources: environment.Resources{CPU: 512, Memory: 1024, DatabaseMode: environment.DatabaseSharedSchema},
+	}
+}
+
+func TestPreviewSchemaNameKeepsUniqueSuffix(t *testing.T) {
+	long := "customer-billing-reconciliation-service-pr-1-a81f2aa"
+	first, second := previewSchemaName(long+"-1ffd"), previewSchemaName(long+"-46fb")
+	if first == second {
+		t.Fatalf("schemas collide: %s", first)
+	}
+	for name, suffix := range map[string]string{first: "_1ffd", second: "_46fb"} {
+		if len(name) > 63 || !strings.HasSuffix(name, suffix) || strings.Contains(name, "-") {
+			t.Fatalf("invalid schema name %q", name)
+		}
+	}
+	if got := previewSchemaName("billing-api-pr-127-a81f2aa-1ffd"); got != "preview_billing_api_pr_127_a81f2aa_1ffd" {
+		t.Fatalf("short schema name = %q", got)
 	}
 }

@@ -1,5 +1,7 @@
 locals {
-  name = substr(var.environment_id, 0, 32)
+  # Target group names are capped at 32 characters and cannot end with a hyphen; the
+  # hash keeps names unique when long environment IDs share a prefix.
+  name = format("%s-%s", trim(substr(var.environment_id, 0, 23), "-"), substr(sha1(var.environment_id), 0, 8))
   tags = merge(var.tags, {
     ManagedBy     = "ephemeral-platform"
     EnvironmentID = var.environment_id
@@ -65,7 +67,7 @@ resource "aws_lb_listener_rule" "preview" {
 }
 
 resource "aws_ecs_task_definition" "preview" {
-  family                   = local.name
+  family                   = var.environment_id
   requires_compatibilities = ["FARGATE"]
   network_mode             = "awsvpc"
   cpu                      = tostring(var.cpu)
