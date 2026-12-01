@@ -64,3 +64,17 @@ func TestCORSOnlyAllowsConfiguredOrigins(t *testing.T) {
 		t.Fatalf("preflight = %d %v", preflight.Code, preflight.Header())
 	}
 }
+
+func TestDemoPreviewsAreOnlyServedWhenEnabled(t *testing.T) {
+	for _, tc := range []struct {
+		options Options
+		want    int
+	}{
+		{Options{DemoPreviews: true, APIKey: "secret"}, http.StatusNotFound},
+		{Options{APIKey: "secret"}, http.StatusUnauthorized},
+	} {
+		if got := serve(newTestHandler(t, tc.options), http.MethodGet, "/preview/missing", nil).Code; got != tc.want {
+			t.Fatalf("demo=%v: got %d, want %d", tc.options.DemoPreviews, got, tc.want)
+		}
+	}
+}

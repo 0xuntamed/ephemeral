@@ -39,7 +39,7 @@ func main() {
 		go service.RunWorker(ctx, cfg.WorkerInterval)
 	}
 	server := &http.Server{
-		Addr: cfg.ListenAddress, Handler: httpapi.New(service, httpapi.Options{APIKey: cfg.APIKey, AllowedOrigins: cfg.CORSAllowedOrigins}, logger),
+		Addr: cfg.ListenAddress, Handler: httpapi.New(service, httpapi.Options{APIKey: cfg.APIKey, AllowedOrigins: cfg.CORSAllowedOrigins, DemoPreviews: cfg.Provider == "demo"}, logger),
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
 		WriteTimeout: 30 * time.Minute, IdleTimeout: 60 * time.Second,
 	}
