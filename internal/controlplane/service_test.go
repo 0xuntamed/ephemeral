@@ -2,6 +2,7 @@ package controlplane
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -411,5 +412,28 @@ func TestDestroyedReplacementDoesNotSupersedeOlderPreview(t *testing.T) {
 	service.supersedeOlder(ctx, ready)
 	if got, _ := service.Get(ctx, old.ID); got.DesiredState != environment.DesiredReady {
 		t.Fatalf("older preview desired state = %s", got.DesiredState)
+	}
+}
+
+func TestFailedPreviewsOfSamePullRequestCountTowardQuota(t *testing.T) {
+	service := newTestService(t)
+	ctx := context.Background()
+	for i, sha := range []string{"a81f2aa", "b92e3bb", "c03f4cc"} {
+		input := validCreateInput()
+		input.CommitSHA = sha
+		item, _, err := service.Create(ctx, input)
+		if err != nil {
+			t.Fatalf("create %d: %v", i, err)
+		}
+		if _, err := service.store.Update(ctx, item.ID, func(item *environment.Environment) error {
+			return item.SetStatus(environment.StatusFailed, "simulated failure", time.Now())
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	input := validCreateInput()
+	input.CommitSHA = "d14a5dd"
+	if _, _, err := service.Create(ctx, input); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("create past quota error = %v", err)
 	}
 }

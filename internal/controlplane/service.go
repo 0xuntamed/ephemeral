@@ -658,11 +658,12 @@ func sanitizeSlug(value string) string {
 // admit enforces capacity and assigns a listener priority that no live environment holds;
 // the store runs it atomically with the insert.
 func (s *Service) admit(active []*environment.Environment, candidate *environment.Environment) error {
-	// Previews of the same pull request are replaced once the candidate is ready, so they
-	// do not count against the quota that would otherwise block every new commit.
+	// A ready preview of the same pull request is retired once the candidate is ready, so it
+	// does not count against the quota that would otherwise block every new commit. Failed or
+	// in-flight previews still count, so failing commits cannot pile up outside the quota.
 	counted := make([]*environment.Environment, 0, len(active))
 	for _, item := range active {
-		if !samePullRequest(item, candidate) {
+		if !samePullRequest(item, candidate) || item.Status != environment.StatusReady {
 			counted = append(counted, item)
 		}
 	}

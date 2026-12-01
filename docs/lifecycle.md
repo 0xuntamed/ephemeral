@@ -44,7 +44,7 @@ Every environment has `expires_at`. Each reconciliation pass marks expired activ
 
 ## New commits on a pull request
 
-Each commit gets its own environment. When it reaches `READY`, older environments for the same repository and pull request are scheduled for destruction with the event `Superseded by <id>`, so the previous preview keeps serving until its replacement is healthy. Previews of the same pull request do not count against the owner or repository quota when a new commit is admitted.
+Each commit gets its own environment. When it reaches `READY`, older environments for the same repository and pull request are scheduled for destruction with the event `Superseded by <id>`, so the previous preview keeps serving until its replacement is healthy. `READY` previews of the same pull request do not count against the owner or repository quota when a new commit is admitted; failed or in-progress ones do.
 
 ## Worker scheduling
 
