@@ -25,6 +25,7 @@ var (
 	ErrInvalidInput   = errors.New("invalid input")
 	ErrInvalidState   = errors.New("invalid environment state")
 	errNotCandidate   = errors.New("not a lifecycle candidate")
+	errDestroyWanted  = errors.New("destruction requested during provisioning")
 	repositoryPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
 	commitPattern     = regexp.MustCompile(`^[A-Fa-f0-9]{7,64}$`)
 )
@@ -66,6 +67,10 @@ type Service struct {
 	now       func() time.Time
 	wake      chan struct{}
 	processMu sync.Mutex
+	slots     chan struct{}
+	opsMu     sync.Mutex
+	ops       map[string]struct{}
+	opsWG     sync.WaitGroup
 	counters  Counters
 }
 
@@ -79,6 +84,7 @@ func New(repository store.Store, infrastructure provider.Provider, cfg Config, l
 	return &Service{
 		store: repository, provider: infrastructure, config: cfg, logger: logger,
 		now: time.Now, wake: make(chan struct{}, 1),
+		slots: make(chan struct{}, cfg.WorkerConcurrency), ops: make(map[string]struct{}),
 	}
 }
 
@@ -286,8 +292,9 @@ func (s *Service) RunWorker(ctx context.Context, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	s.logger.Info("lifecycle worker started", "provider", s.provider.Name(), "interval", interval)
+	defer s.opsWG.Wait()
 	for {
-		if err := s.ProcessOnce(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		if err := s.reconcile(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			s.logger.Error("lifecycle reconciliation failed", "error", err)
 		}
 		select {
@@ -303,7 +310,18 @@ func (s *Service) TriggerReconcile() {
 	s.signalWorker()
 }
 
+// ProcessOnce runs one reconciliation pass and waits for the operations it started.
 func (s *Service) ProcessOnce(ctx context.Context) error {
+	if err := s.reconcile(ctx); err != nil {
+		return err
+	}
+	s.opsWG.Wait()
+	return ctx.Err()
+}
+
+// reconcile schedules cleanup and starts lifecycle operations without waiting for them, so
+// one slow Terraform run cannot delay TTL reaping or other environments.
+func (s *Service) reconcile(ctx context.Context) error {
 	if !s.processMu.TryLock() {
 		return nil
 	}
@@ -320,7 +338,7 @@ func (s *Service) ProcessOnce(ctx context.Context) error {
 			}
 			continue
 		}
-		if isInFlight(item.Status) && now.Sub(item.UpdatedAt) > s.config.OperationTimeout {
+		if isInFlight(item.Status) && now.Sub(item.UpdatedAt) > s.config.OperationTimeout && !s.isRunning(item.ID) {
 			_, err := s.store.Update(ctx, item.ID, func(current *environment.Environment) error {
 				if !isInFlight(current.Status) || now.Sub(current.UpdatedAt) <= s.config.OperationTimeout {
 					return errNotCandidate
@@ -341,40 +359,58 @@ func (s *Service) ProcessOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	sem := make(chan struct{}, s.config.WorkerConcurrency)
-	var wg sync.WaitGroup
 	for _, item := range items {
 		if item.NextAttemptAt.After(now) {
 			continue
 		}
 		shouldProvision := item.DesiredState == environment.DesiredReady && item.Status == environment.StatusRequested
-		shouldDestroy := item.DesiredState == environment.DesiredDestroyed && item.Status != environment.StatusDestroyed && item.Status != environment.StatusDestroying && item.Status != environment.StatusFailedCleaned
-		if !shouldProvision && !shouldDestroy {
-			continue
+		shouldDestroy := item.DesiredState == environment.DesiredDestroyed && item.Status != environment.StatusDestroyed && item.Status != environment.StatusDestroying && item.Status != environment.StatusFailedCleaned && !isProvisioning(item.Status)
+		switch {
+		case shouldProvision:
+			s.startOperation(ctx, item.ID, s.processProvision)
+		case shouldDestroy:
+			s.startOperation(ctx, item.ID, s.processDestroy)
 		}
-		item := item
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				return
-			}
-			var operationErr error
-			if shouldProvision {
-				operationErr = s.processProvision(ctx, item.ID)
-			} else {
-				operationErr = s.processDestroy(ctx, item.ID)
-			}
-			if operationErr != nil && !errors.Is(operationErr, errNotCandidate) && !errors.Is(operationErr, context.Canceled) {
-				s.logger.Error("environment operation failed", "environment_id", item.ID, "error", operationErr)
-			}
-		}()
 	}
-	wg.Wait()
 	return ctx.Err()
+}
+
+func (s *Service) isRunning(id string) bool {
+	s.opsMu.Lock()
+	defer s.opsMu.Unlock()
+	_, running := s.ops[id]
+	return running
+}
+
+// startOperation runs at most one operation per environment in this process, bounded by
+// WorkerConcurrency. Completion wakes the worker so follow-up work starts promptly.
+func (s *Service) startOperation(ctx context.Context, id string, run func(context.Context, string) error) {
+	s.opsMu.Lock()
+	if _, running := s.ops[id]; running {
+		s.opsMu.Unlock()
+		return
+	}
+	s.ops[id] = struct{}{}
+	s.opsMu.Unlock()
+	s.opsWG.Add(1)
+	go func() {
+		defer s.opsWG.Done()
+		defer func() {
+			s.opsMu.Lock()
+			delete(s.ops, id)
+			s.opsMu.Unlock()
+			s.signalWorker()
+		}()
+		select {
+		case s.slots <- struct{}{}:
+			defer func() { <-s.slots }()
+		case <-ctx.Done():
+			return
+		}
+		if err := run(ctx, id); err != nil && !errors.Is(err, errNotCandidate) && !errors.Is(err, context.Canceled) {
+			s.logger.Error("environment operation failed", "environment_id", id, "error", err)
+		}
+	}()
 }
 
 func (s *Service) processProvision(parent context.Context, id string) error {
@@ -397,11 +433,20 @@ func (s *Service) processProvision(parent context.Context, id string) error {
 	started := time.Now()
 	reporter := func(status environment.Status, message string) error {
 		_, err := s.store.Update(ctx, id, func(item *environment.Environment) error {
+			if item.DesiredState == environment.DesiredDestroyed {
+				return errDestroyWanted
+			}
 			return item.SetStatus(status, message, s.now().UTC())
 		})
 		return err
 	}
 	result, err := s.provider.Provision(ctx, claimed, reporter)
+	if errors.Is(err, errDestroyWanted) {
+		_, updateErr := s.store.Update(parent, id, func(item *environment.Environment) error {
+			return item.SetStatus(environment.StatusFailed, "Provisioning stopped because destruction was requested", s.now().UTC())
+		})
+		return updateErr
+	}
 	if err != nil {
 		s.counters.provisionFailed.Add(1)
 		_, updateErr := s.store.Update(parent, id, func(item *environment.Environment) error {
@@ -439,7 +484,7 @@ func (s *Service) processProvision(parent context.Context, id string) error {
 func (s *Service) processDestroy(parent context.Context, id string) error {
 	now := s.now().UTC()
 	claimed, err := s.store.Update(parent, id, func(item *environment.Environment) error {
-		if item.DesiredState != environment.DesiredDestroyed || item.Status == environment.StatusDestroyed || item.Status == environment.StatusDestroying || item.NextAttemptAt.After(now) {
+		if item.DesiredState != environment.DesiredDestroyed || item.Status == environment.StatusDestroyed || item.Status == environment.StatusDestroying || isProvisioning(item.Status) || item.NextAttemptAt.After(now) {
 			return errNotCandidate
 		}
 		if err := item.SetStatus(environment.StatusDestroying, "Destroying cloud resources and isolated data", now); err != nil {
@@ -596,7 +641,13 @@ func retryBackoff(attempt int) time.Duration {
 }
 
 func isInFlight(status environment.Status) bool {
-	return status == environment.StatusPlanning || status == environment.StatusProvisioning || status == environment.StatusHealthCheck || status == environment.StatusDestroying
+	return isProvisioning(status) || status == environment.StatusDestroying
+}
+
+// isProvisioning reports whether a provision operation owns the environment. Destroy waits
+// for it to stop, because a concurrent destroy could finish before apply creates resources.
+func isProvisioning(status environment.Status) bool {
+	return status == environment.StatusPlanning || status == environment.StatusProvisioning || status == environment.StatusHealthCheck
 }
 
 func truncate(value string, limit int) string {

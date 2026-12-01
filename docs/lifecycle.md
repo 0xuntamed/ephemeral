@@ -42,6 +42,12 @@ Once an environment is `DESTROYED` or `FAILED_CLEANED`, its key is released on t
 
 Every environment has `expires_at`. Each reconciliation pass marks expired active environments with desired state `DESTROYED`. A subsequent worker claim performs provider cleanup. This is independent of PR-close delivery.
 
+## Worker scheduling
+
+Each reconciliation pass starts operations in the background and returns, so a long Terraform run never delays TTL reaping or other environments. A process runs at most one operation per environment and at most `WORKER_CONCURRENCY` in total.
+
+A destroy request on an environment that is still `PLANNING`, `PROVISIONING`, or `HEALTH_CHECK` does not start `terraform destroy` immediately. The provisioner stops at its next stage boundary (it is not killed, so Terraform state and locks stay consistent), the environment moves to `FAILED`, and the next pass destroys it from the same workspace.
+
 ## Crash recovery
 
 Planning, provisioning, health-check, and destroy operations have an `updated_at` lease. If that lease exceeds `OPERATION_TIMEOUT`, reconciliation marks the environment `ORPHANED` and schedules cleanup. Destroy failures use exponential backoff capped at 64 seconds. Errors are truncated to 4,000 characters before persistence, and the latest 100 lifecycle events are retained.
