@@ -292,3 +292,38 @@ func TestConcurrentCreatesRespectCapacityAndUniquePriorities(t *testing.T) {
 		seen[item.RoutingPriority] = true
 	}
 }
+
+func TestNewCommitSupersedesOlderPreviewOnceReady(t *testing.T) {
+	service := newTestService(t)
+	ctx := context.Background()
+	var ids []string
+	for _, sha := range []string{"a81f2aa", "b92e3bb", "c03f4cc", "d14a5dd"} {
+		input := validCreateInput()
+		input.CommitSHA = sha
+		input.IdempotencyKey = ""
+		item, _, err := service.Create(ctx, input)
+		if err != nil {
+			t.Fatalf("create %s: %v", sha, err)
+		}
+		ids = append(ids, item.ID)
+		if err := service.ProcessOnce(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := service.ProcessOnce(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, id := range ids {
+		item, err := service.Get(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		latest := i == len(ids)-1
+		if latest && item.Status != environment.StatusReady {
+			t.Fatalf("latest preview status = %s", item.Status)
+		}
+		if !latest && item.Status != environment.StatusDestroyed {
+			t.Fatalf("superseded preview %s status = %s", id, item.Status)
+		}
+	}
+}

@@ -42,6 +42,10 @@ Once an environment is `DESTROYED` or `FAILED_CLEANED`, its key is released on t
 
 Every environment has `expires_at`. Each reconciliation pass marks expired active environments with desired state `DESTROYED`. A subsequent worker claim performs provider cleanup. This is independent of PR-close delivery.
 
+## New commits on a pull request
+
+Each commit gets its own environment. When it reaches `READY`, older environments for the same repository and pull request are scheduled for destruction with the event `Superseded by <id>`, so the previous preview keeps serving until its replacement is healthy. Previews of the same pull request do not count against the owner or repository quota when a new commit is admitted.
+
 ## Worker scheduling
 
 Each reconciliation pass starts operations in the background and returns, so a long Terraform run never delays TTL reaping or other environments. A process runs at most one operation per environment and at most `WORKER_CONCURRENCY` in total.

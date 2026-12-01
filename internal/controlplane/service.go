@@ -459,7 +459,7 @@ func (s *Service) processProvision(parent context.Context, id string) error {
 		}
 		return err
 	}
-	_, err = s.store.Update(parent, id, func(item *environment.Environment) error {
+	ready, err := s.store.Update(parent, id, func(item *environment.Environment) error {
 		now := s.now().UTC()
 		if err := item.SetStatus(environment.StatusReady, "Preview environment is ready", now); err != nil {
 			return err
@@ -474,8 +474,31 @@ func (s *Service) processProvision(parent context.Context, id string) error {
 	if err == nil {
 		s.counters.provisionSucceeded.Add(1)
 		s.logger.Info("environment ready", "environment_id", id, "duration", time.Since(started))
+		s.supersedeOlder(parent, ready)
 	}
 	return err
+}
+
+// supersedeOlder retires previews of earlier commits on the same pull request once the
+// newer one is ready, so reviewers keep a working preview while the replacement rolls out.
+func (s *Service) supersedeOlder(ctx context.Context, ready *environment.Environment) {
+	items, err := s.store.List(ctx, store.Filter{Repository: ready.Repository})
+	if err != nil {
+		s.logger.Error("list superseded environments", "environment_id", ready.ID, "error", err)
+		return
+	}
+	for _, item := range items {
+		if !samePullRequest(item, ready) || item.ID == ready.ID || item.DesiredState != environment.DesiredReady || !item.CreatedAt.Before(ready.CreatedAt) {
+			continue
+		}
+		if _, err := s.RequestDestroy(ctx, item.ID, "Superseded by "+ready.ID); err != nil {
+			s.logger.Error("destroy superseded environment", "environment_id", item.ID, "error", err)
+		}
+	}
+}
+
+func samePullRequest(a, b *environment.Environment) bool {
+	return a.PullRequest > 0 && a.PullRequest == b.PullRequest && a.Repository == b.Repository
 }
 
 func (s *Service) processDestroy(parent context.Context, id string) error {
@@ -617,7 +640,15 @@ func sanitizeSlug(value string) string {
 // admit enforces capacity and assigns a listener priority that no live environment holds;
 // the store runs it atomically with the insert.
 func (s *Service) admit(active []*environment.Environment, candidate *environment.Environment) error {
-	if err := s.config.Policy.ValidateCapacity(active, candidate.Owner, candidate.Repository); err != nil {
+	// Previews of the same pull request are replaced once the candidate is ready, so they
+	// do not count against the quota that would otherwise block every new commit.
+	counted := make([]*environment.Environment, 0, len(active))
+	for _, item := range active {
+		if !samePullRequest(item, candidate) {
+			counted = append(counted, item)
+		}
+	}
+	if err := s.config.Policy.ValidateCapacity(counted, candidate.Owner, candidate.Repository); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
 	used := make(map[int]bool, len(active))
