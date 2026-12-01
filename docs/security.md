@@ -9,7 +9,7 @@
 
 ## Authentication and authorization
 
-`EPHEMERAL_API_KEY` enables bearer authentication for API and metrics endpoints. With `PROVIDER=terraform` the API refuses to start without it, so a missing secret fails closed instead of exposing endpoints that create and destroy infrastructure; the standalone worker serves no HTTP and does not need it. It is suitable for the demo but not a complete multi-tenant authorization system. Production should terminate OIDC at an identity-aware proxy or add JWT validation and repository/owner authorization in the API.
+`EPHEMERAL_API_KEY` enables bearer authentication for API and metrics endpoints. With `PROVIDER=terraform` the API refuses to start without it, so a missing secret fails closed instead of exposing endpoints that create and destroy infrastructure; the standalone worker serves no HTTP and does not need it. The dashboard asks for the key on the first 401 and keeps it in `sessionStorage` for that tab. CORS is closed by default because the bundled dashboard calls the API through its own origin; set `CORS_ALLOWED_ORIGINS` only for dashboards hosted elsewhere. Compose publishes the API on `127.0.0.1` only. It is suitable for the demo but not a complete multi-tenant authorization system. Production should terminate OIDC at an identity-aware proxy or add JWT validation and repository/owner authorization in the API.
 
 Preview endpoints are intentionally unauthenticated in the local simulator. Put production previews behind your access proxy or ALB OIDC when the application is not public.
 

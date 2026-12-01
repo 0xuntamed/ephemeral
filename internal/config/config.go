@@ -14,6 +14,7 @@ type Config struct {
 	PreviewDatabaseURL     string
 	FileStorePath          string
 	APIKey                 string
+	CORSAllowedOrigins     []string
 	Provider               string
 	PreviewDomain          string
 	DefaultImage           string
@@ -42,6 +43,7 @@ func Load() (Config, error) {
 		PreviewDatabaseURL:     strings.TrimSpace(os.Getenv("PREVIEW_DATABASE_URL")),
 		FileStorePath:          env("FILE_STORE_PATH", "data/environments.json"),
 		APIKey:                 strings.TrimSpace(os.Getenv("EPHEMERAL_API_KEY")),
+		CORSAllowedOrigins:     list("CORS_ALLOWED_ORIGINS"),
 		Provider:               strings.ToLower(env("PROVIDER", "demo")),
 		PreviewDomain:          env("PREVIEW_DOMAIN", "preview.localhost"),
 		DefaultImage:           env("DEFAULT_IMAGE", "demo-service:latest"),
@@ -109,6 +111,16 @@ func env(key, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+func list(key string) []string {
+	var values []string
+	for _, value := range strings.Split(os.Getenv(key), ",") {
+		if value = strings.TrimSpace(value); value != "" {
+			values = append(values, value)
+		}
+	}
+	return values
 }
 
 func duration(key string, fallback time.Duration) (time.Duration, error) {

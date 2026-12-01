@@ -1,5 +1,11 @@
-import { useState } from 'react'
-import { createEnvironment, destroyEnvironment, extendEnvironment, retryEnvironment } from './api'
+import { useState, type FormEvent } from 'react'
+import {
+  createEnvironment,
+  destroyEnvironment,
+  extendEnvironment,
+  retryEnvironment,
+  setApiKey,
+} from './api'
 import { CreateDialog } from './components/CreateDialog'
 import { DetailPanel } from './components/DetailPanel'
 import { EnvironmentCard } from './components/EnvironmentCard'
@@ -24,7 +30,8 @@ import type { CreateEnvironmentInput, PreviewEnvironment, Status } from './types
 import { useEnvironments } from './useEnvironments'
 
 export function App() {
-  const { items, loading, refreshing, error, lastUpdated, refresh } = useEnvironments()
+  const { items, loading, refreshing, error, unauthorized, lastUpdated, refresh } =
+    useEnvironments()
   const [query, setQuery] = useState('')
   const [status, setStatus] = useState<Status | 'ALL'>('ALL')
   const [createOpen, setCreateOpen] = useState(false)
@@ -258,7 +265,14 @@ export function App() {
             </div>
           </div>
 
-          {error ? (
+          {unauthorized ? (
+            <ApiKeyPrompt
+              onSubmit={(key) => {
+                setApiKey(key)
+                void refresh()
+              }}
+            />
+          ) : error ? (
             <div
               className="mb-6 flex flex-col gap-4 border border-ember-500/60 bg-ember-950/60 p-4 text-ember-200 sm:flex-row sm:items-center"
               role="alert"
@@ -340,6 +354,41 @@ export function App() {
         />
       ) : null}
     </div>
+  )
+}
+
+function ApiKeyPrompt({ onSubmit }: { onSubmit: (key: string) => void }) {
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    onSubmit(String(new FormData(event.currentTarget).get('api_key')).trim())
+  }
+
+  return (
+    <form
+      className="mb-6 flex flex-col gap-4 border border-amber/50 bg-amber/10 p-4 text-amber-bright sm:flex-row sm:items-center"
+      onSubmit={submit}
+    >
+      <AlertIcon className="size-5 shrink-0" />
+      <label className="min-w-0 flex-1" htmlFor="api_key">
+        <strong className="block font-label text-xs uppercase tracking-[0.16em]">
+          API key required
+        </strong>
+        <span className="mt-1 block text-sm text-amber-bright/80">
+          Enter the control plane key. It is kept for this browser tab only.
+        </span>
+      </label>
+      <input
+        className="min-h-11 border border-stage-line bg-stage-raised px-3 py-2 text-sm text-stage-ink outline-none focus:border-amber sm:w-72"
+        id="api_key"
+        name="api_key"
+        type="password"
+        autoComplete="current-password"
+        required
+      />
+      <Button size="sm" type="submit">
+        Connect
+      </Button>
+    </form>
   )
 }
 
