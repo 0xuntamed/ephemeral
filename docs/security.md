@@ -6,6 +6,7 @@
 - The controller validates lifecycle identifiers before using them in filesystem paths, Terraform workspaces, database identifiers, or hostnames.
 - Terraform is executed directly with an argument array; no user field is interpolated into a shell command.
 - PostgreSQL schema names are derived by the controller, limited to 63 characters, checked against a strict identifier pattern, and quoted.
+- **Known gap:** every preview task connects with the RDS master credentials, so schemas separate data by convention only; a preview can read or drop another preview's schema. Per-preview roles (IAM database authentication or a generated password per environment) are needed before previews hold sensitive data.
 
 ## Authentication and authorization
 
