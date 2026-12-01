@@ -66,7 +66,21 @@ pipeline {
     stage('Request preview') {
       when { expression { params.PR_ACTION == 'deploy' } }
       steps {
-        withCredentials([string(credentialsId: 'ephemeral-controller-token', variable: 'CONTROLLER_TOKEN')]) {
+        withCredentials([
+          string(credentialsId: 'ephemeral-controller-token', variable: 'CONTROLLER_TOKEN'),
+          string(credentialsId: 'github-token', variable: 'GITHUB_TOKEN')
+        ]) {
+          script {
+            // Only a build that contains the pull request head may retire older previews;
+            // rebuilding an old commit (or failing to read the head) keeps them running.
+            env.SUPERSEDE_PREVIOUS = (sh(returnStatus: true, script: '''
+              head_sha=$(curl --fail --silent --show-error \
+                -H "Authorization: Bearer $GITHUB_TOKEN" \
+                -H "Accept: application/vnd.github+json" \
+                "$GITHUB_API_URL/repos/$REPOSITORY/pulls/$CHANGE_ID" | jq -r .head.sha)
+              git merge-base --is-ancestor "$head_sha" HEAD
+            ''') == 0).toString()
+          }
           writeJSON file: 'environment-request.json', json: [
             repository: params.REPOSITORY,
             branch: env.CHANGE_BRANCH ?: env.BRANCH_NAME,
@@ -75,7 +89,8 @@ pipeline {
             owner: env.CHANGE_AUTHOR ?: 'jenkins',
             image: env.IMAGE_URI,
             ttl: params.PREVIEW_TTL,
-            resources: [cpu: 512, memory: 1024, database_mode: 'shared-schema']
+            resources: [cpu: 512, memory: 1024, database_mode: 'shared-schema'],
+            supersede_previous: env.SUPERSEDE_PREVIOUS == 'true'
           ]
           sh '''
             curl --fail-with-body --silent --show-error \

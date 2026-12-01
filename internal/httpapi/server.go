@@ -46,6 +46,8 @@ type createRequest struct {
 	Image       string                `json:"image"`
 	TTL         string                `json:"ttl"`
 	Resources   environment.Resources `json:"resources"`
+	// SupersedePrevious defaults to true; false keeps earlier previews of the pull request.
+	SupersedePrevious *bool `json:"supersede_previous"`
 }
 
 type extendRequest struct {
@@ -168,6 +170,7 @@ func (s *Server) createEnvironment(writer http.ResponseWriter, request *http.Req
 		PullRequest: body.PullRequest, Owner: body.Owner, Image: body.Image,
 		TTL: ttl, Resources: body.Resources,
 		IdempotencyKey: strings.TrimSpace(request.Header.Get("Idempotency-Key")),
+		KeepPrevious:   body.SupersedePrevious != nil && !*body.SupersedePrevious,
 	})
 	if err != nil {
 		s.writeServiceError(writer, err)

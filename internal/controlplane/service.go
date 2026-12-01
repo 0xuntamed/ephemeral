@@ -52,6 +52,9 @@ type CreateInput struct {
 	TTL            time.Duration
 	Resources      environment.Resources
 	IdempotencyKey string
+	// KeepPrevious leaves earlier previews of the pull request running, e.g. when
+	// rebuilding a commit that is no longer the pull request head.
+	KeepPrevious bool
 }
 
 type Counters struct {
@@ -170,7 +173,7 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (*environment.E
 	item := &environment.Environment{
 		ID: id, IdempotencyKey: input.IdempotencyKey, Repository: input.Repository,
 		Branch: input.Branch, CommitSHA: input.CommitSHA, PullRequest: input.PullRequest,
-		Owner: input.Owner, Image: input.Image, Status: environment.StatusRequested,
+		KeepPrevious: input.KeepPrevious, Owner: input.Owner, Image: input.Image, Status: environment.StatusRequested,
 		DesiredState: environment.DesiredReady, StatusMessage: "Environment request accepted",
 		TerraformWorkspace: id, DatabaseSchema: databaseSchema,
 		Resources:           input.Resources,
@@ -496,7 +499,7 @@ func (s *Service) processProvision(parent context.Context, id string) error {
 // supersedeOlder retires previews of earlier commits on the same pull request once the
 // newer one is ready, so reviewers keep a working preview while the replacement rolls out.
 func (s *Service) supersedeOlder(ctx context.Context, ready *environment.Environment) {
-	if ready.DesiredState != environment.DesiredReady {
+	if ready.DesiredState != environment.DesiredReady || ready.KeepPrevious {
 		return
 	}
 	items, err := s.store.List(ctx, store.Filter{Repository: ready.Repository})
@@ -663,7 +666,7 @@ func (s *Service) admit(active []*environment.Environment, candidate *environmen
 	// in-flight previews still count, so failing commits cannot pile up outside the quota.
 	counted := make([]*environment.Environment, 0, len(active))
 	for _, item := range active {
-		if !samePullRequest(item, candidate) || item.Status != environment.StatusReady {
+		if candidate.KeepPrevious || !samePullRequest(item, candidate) || item.Status != environment.StatusReady {
 			counted = append(counted, item)
 		}
 	}

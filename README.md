@@ -86,7 +86,8 @@ curl -X POST http://localhost:8080/api/v1/environments \
     "owner": "bilal",
     "image": "demo-service:latest",
     "ttl": "6h",
-    "resources": {"cpu": 512, "memory": 1024, "database_mode": "shared-schema"}
+    "resources": {"cpu": 512, "memory": 1024, "database_mode": "shared-schema"},
+    "supersede_previous": true
   }'
 ```
 

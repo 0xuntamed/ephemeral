@@ -437,3 +437,29 @@ func TestFailedPreviewsOfSamePullRequestCountTowardQuota(t *testing.T) {
 		t.Fatalf("create past quota error = %v", err)
 	}
 }
+
+func TestKeepPreviousLeavesOlderPreviewRunning(t *testing.T) {
+	service := newTestService(t)
+	ctx := context.Background()
+	current, _, err := service.Create(ctx, validCreateInput())
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := validCreateInput()
+	input.CommitSHA = "b92e3bb"
+	input.KeepPrevious = true
+	rebuild, _, err := service.Create(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if err := service.ProcessOnce(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []string{current.ID, rebuild.ID} {
+		if item, _ := service.Get(ctx, id); item.Status != environment.StatusReady || item.DesiredState != environment.DesiredReady {
+			t.Fatalf("preview %s status = %s desired = %s", id, item.Status, item.DesiredState)
+		}
+	}
+}
