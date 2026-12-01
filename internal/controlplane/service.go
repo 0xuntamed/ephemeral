@@ -36,6 +36,8 @@ type Config struct {
 	Policy            policy.Policy
 	OperationTimeout  time.Duration
 	WorkerConcurrency int
+	// MaxProvisionAttempts bounds automatic provisioning retries; values below 1 mean 1.
+	MaxProvisionAttempts int
 }
 
 type CreateInput struct {
@@ -80,6 +82,9 @@ func New(repository store.Store, infrastructure provider.Provider, cfg Config, l
 	}
 	if cfg.WorkerConcurrency < 1 {
 		cfg.WorkerConcurrency = 1
+	}
+	if cfg.MaxProvisionAttempts < 1 {
+		cfg.MaxProvisionAttempts = 1
 	}
 	return &Service{
 		store: repository, provider: infrastructure, config: cfg, logger: logger,
@@ -452,7 +457,14 @@ func (s *Service) processProvision(parent context.Context, id string) error {
 				return transitionErr
 			}
 			item.LastError = truncate(err.Error(), 4000)
-			return nil
+			if item.DesiredState != environment.DesiredReady || item.ProvisionAttempts >= s.config.MaxProvisionAttempts {
+				return nil
+			}
+			// Terraform apply is idempotent against the same workspace, so a retry resumes from
+			// whatever the failed attempt created.
+			backoff := retryBackoff(item.ProvisionAttempts)
+			item.NextAttemptAt = now.Add(backoff)
+			return item.SetStatus(environment.StatusRequested, fmt.Sprintf("Retrying provisioning in %s (attempt %d of %d)", backoff, item.ProvisionAttempts+1, s.config.MaxProvisionAttempts), now)
 		})
 		if updateErr != nil {
 			return errors.Join(err, updateErr)

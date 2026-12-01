@@ -130,6 +130,7 @@ The included platform Terraform is a cost-conscious reference baseline: Fargate 
 | `MAX_ENVIRONMENTS_PER_REPO` | `10` | Active environment quota per repository |
 | `WORKER_CONCURRENCY` | `4` | Parallel lifecycle operations |
 | `OPERATION_TIMEOUT` | `20m` | Provision/destroy lease and deadline |
+| `MAX_PROVISION_ATTEMPTS` | `3` | Provisioning attempts, with exponential backoff, before an environment stays `FAILED` |
 | `EPHEMERAL_API_KEY` | empty | Bearer token for API/metrics; required with `PROVIDER=terraform`. The dashboard prompts for it and keeps it in session storage |
 | `CORS_ALLOWED_ORIGINS` | empty | Comma-separated browser origins allowed to call the API cross-origin; the bundled dashboard is same-origin and needs none |
 | `TERRAFORM_BACKEND_CONFIG` | empty | Absolute or relative S3 backend config path |

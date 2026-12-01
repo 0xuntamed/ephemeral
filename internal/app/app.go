@@ -38,6 +38,7 @@ func Build(ctx context.Context, cfg config.Config, logger *slog.Logger) (*contro
 			MaxEnvironmentsPerRepo: cfg.MaxEnvironmentsPerRepo,
 		},
 		OperationTimeout: cfg.OperationTimeout, WorkerConcurrency: cfg.WorkerConcurrency,
+		MaxProvisionAttempts: cfg.MaxProvisionAttempts,
 	}, logger)
 	return service, repository, nil
 }

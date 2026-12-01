@@ -2,6 +2,7 @@ package controlplane
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"strings"
@@ -325,5 +326,58 @@ func TestNewCommitSupersedesOlderPreviewOnceReady(t *testing.T) {
 		if !latest && item.Status != environment.StatusDestroyed {
 			t.Fatalf("superseded preview %s status = %s", id, item.Status)
 		}
+	}
+}
+
+type flakyProvider struct {
+	provider.Demo
+	failures int
+	calls    int
+}
+
+func (f *flakyProvider) Provision(ctx context.Context, item *environment.Environment, report provider.Reporter) (provider.ProvisionResult, error) {
+	f.calls++
+	if f.calls <= f.failures {
+		return provider.ProvisionResult{}, fmt.Errorf("transient failure %d", f.calls)
+	}
+	return f.Demo.Provision(ctx, item, report)
+}
+
+func TestFailedProvisionRetriesWithBackoff(t *testing.T) {
+	for _, tc := range []struct {
+		failures int
+		want     environment.Status
+	}{{failures: 2, want: environment.StatusReady}, {failures: 3, want: environment.StatusFailed}} {
+		repository, err := store.NewFileStore("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		flaky := &flakyProvider{Demo: provider.Demo{PreviewDomain: "preview.test"}, failures: tc.failures}
+		service := New(repository, flaky, Config{
+			PreviewDomain: "preview.test", DefaultImage: "demo:latest",
+			Policy:           policy.Policy{DefaultTTL: time.Hour, MaxTTL: time.Hour, MaxCPU: 2048, MaxMemory: 4096, MaxEnvironmentsPerUser: 3, MaxEnvironmentsPerRepo: 3},
+			OperationTimeout: time.Second, WorkerConcurrency: 1, MaxProvisionAttempts: 3,
+		}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		clock := time.Now()
+		service.now = func() time.Time { return clock }
+		ctx := context.Background()
+		item, _, err := service.Create(ctx, validCreateInput())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 5; i++ {
+			if err := service.ProcessOnce(ctx); err != nil {
+				t.Fatal(err)
+			}
+			clock = clock.Add(time.Minute)
+		}
+		got, err := service.Get(ctx, item.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != tc.want || flaky.calls != min(tc.failures+1, 3) {
+			t.Fatalf("failures=%d: status %s after %d calls", tc.failures, got.Status, flaky.calls)
+		}
+		_ = repository.Close()
 	}
 }

@@ -27,6 +27,7 @@ type Config struct {
 	WorkerEnabled          bool
 	WorkerInterval         time.Duration
 	WorkerConcurrency      int
+	MaxProvisionAttempts   int
 	OperationTimeout       time.Duration
 	DemoStageDelay         time.Duration
 	DemoPreviewBaseURL     string
@@ -82,6 +83,9 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	if cfg.WorkerConcurrency, err = integer("WORKER_CONCURRENCY", 4); err != nil {
+		return Config{}, err
+	}
+	if cfg.MaxProvisionAttempts, err = integer("MAX_PROVISION_ATTEMPTS", 3); err != nil {
 		return Config{}, err
 	}
 	if cfg.WorkerEnabled, err = boolean("RUN_WORKER", true); err != nil {
