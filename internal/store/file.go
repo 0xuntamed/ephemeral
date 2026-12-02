@@ -102,7 +102,7 @@ func replaceFile(tmp, destination string) error {
 	return os.Remove(tmp)
 }
 
-func (s *FileStore) Create(_ context.Context, candidate *environment.Environment) (*environment.Environment, bool, error) {
+func (s *FileStore) Create(_ context.Context, candidate *environment.Environment, admit Admit) (*environment.Environment, bool, error) {
 	if err := candidate.Validate(); err != nil {
 		return nil, false, err
 	}
@@ -110,6 +110,21 @@ func (s *FileStore) Create(_ context.Context, candidate *environment.Environment
 	defer s.mu.Unlock()
 	if id, ok := s.byKey[candidate.IdempotencyKey]; ok {
 		return s.items[id].Clone(), false, nil
+	}
+	if admit != nil {
+		active := make([]*environment.Environment, 0, len(s.items))
+		for _, item := range s.items {
+			if !isTerminal(item.Status) {
+				active = append(active, item.Clone())
+			}
+		}
+		candidate = candidate.Clone()
+		if err := admit(active, candidate); err != nil {
+			return nil, false, err
+		}
+		if err := candidate.Validate(); err != nil {
+			return nil, false, err
+		}
 	}
 	if _, ok := s.items[candidate.ID]; ok {
 		return nil, false, ErrConflict
@@ -168,9 +183,21 @@ func (s *FileStore) Update(_ context.Context, id string, mutate func(*environmen
 	if err := updated.Validate(); err != nil {
 		return nil, err
 	}
+	keyChanged := updated.IdempotencyKey != current.IdempotencyKey
+	if keyChanged {
+		if _, taken := s.byKey[updated.IdempotencyKey]; taken {
+			return nil, ErrConflict
+		}
+		delete(s.byKey, current.IdempotencyKey)
+		s.byKey[updated.IdempotencyKey] = id
+	}
 	s.items[id] = updated
 	if err := s.persistLocked(); err != nil {
 		s.items[id] = current
+		if keyChanged {
+			delete(s.byKey, updated.IdempotencyKey)
+			s.byKey[current.IdempotencyKey] = id
+		}
 		return nil, err
 	}
 	return updated.Clone(), nil

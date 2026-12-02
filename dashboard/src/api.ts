@@ -11,14 +11,31 @@ interface ErrorResponse {
   error?: { message?: string }
 }
 
+const API_KEY_STORAGE = 'ephemeral.apiKey'
+
+export class UnauthorizedError extends Error {
+  constructor() {
+    super('The control plane requires an API key.')
+    this.name = 'UnauthorizedError'
+  }
+}
+
+export function setApiKey(key: string) {
+  if (key === '') sessionStorage.removeItem(API_KEY_STORAGE)
+  else sessionStorage.setItem(API_KEY_STORAGE, key)
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const apiKey = sessionStorage.getItem(API_KEY_STORAGE)
   const response = await fetch(`${API_BASE}${path}`, {
     ...init,
     headers: {
       'Content-Type': 'application/json',
+      ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
       ...init?.headers,
     },
   })
+  if (response.status === 401) throw new UnauthorizedError()
   if (!response.ok) {
     const body = (await response.json().catch(() => ({}))) as ErrorResponse
     throw new Error(body.error?.message ?? `Request failed with status ${response.status}`)

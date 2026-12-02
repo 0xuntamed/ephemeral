@@ -3,8 +3,11 @@
 | Failure | Detection | Recovery |
 |---|---|---|
 | Duplicate webhook | Unique idempotency key | Return existing environment |
+| CI re-run after the preview was destroyed | Key matches a `DESTROYED`/`FAILED_CLEANED` record | Release the old key and provision a fresh environment |
+| CI re-run while the preview is being torn down | Returned environment has `desired_state: DESTROYED` | Jenkins fails fast; re-run once cleanup finishes |
+| API started with `PROVIDER=terraform` and no `EPHEMERAL_API_KEY` | Startup validation | API refuses to start instead of serving unauthenticated provisioning |
 | CI dies after create | Durable desired state | Worker continues independently |
-| Terraform apply fails | Provider error | Mark `FAILED`, preserve diagnostics, allow retry/cleanup |
+| Terraform apply fails | Provider error | Retry with backoff up to `MAX_PROVISION_ATTEMPTS`, then mark `FAILED`, preserve diagnostics, allow retry/cleanup |
 | Partial AWS resources | Terraform workspace state | Destroy from the same workspace |
 | Preview never becomes healthy | Health polling hits operation deadline | Mark `FAILED`; operator can inspect and clean up |
 | PR-close webhook is missed | `expires_at` scan | TTL reaper schedules destroy |
