@@ -62,6 +62,7 @@ type Environment struct {
 	Branch              string          `json:"branch"`
 	CommitSHA           string          `json:"commit_sha"`
 	PullRequest         int             `json:"pull_request"`
+	KeepPrevious        bool            `json:"keep_previous,omitempty"`
 	Owner               string          `json:"owner"`
 	Image               string          `json:"image"`
 	Status              Status          `json:"status"`

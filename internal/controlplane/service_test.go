@@ -2,8 +2,12 @@ package controlplane
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -228,5 +232,234 @@ func validCreateInput() CreateInput {
 		Repository: "acme/billing-api", Branch: "feature/checkout",
 		CommitSHA: "a81f2aa", PullRequest: 127, Owner: "bilal",
 		Resources: environment.Resources{CPU: 512, Memory: 1024, DatabaseMode: environment.DatabaseSharedSchema},
+	}
+}
+
+func TestPreviewSchemaNameKeepsUniqueSuffix(t *testing.T) {
+	long := "customer-billing-reconciliation-service-pr-1-a81f2aa"
+	first, second := previewSchemaName(long+"-1ffd"), previewSchemaName(long+"-46fb")
+	if first == second {
+		t.Fatalf("schemas collide: %s", first)
+	}
+	if third := previewSchemaName(long + "x-1ffd"); third == first {
+		t.Fatalf("schemas collide when IDs differ only in truncated characters: %s", first)
+	}
+	for _, name := range []string{first, second} {
+		if len(name) > 63 || strings.Contains(name, "-") {
+			t.Fatalf("invalid schema name %q", name)
+		}
+	}
+	if got := previewSchemaName("billing-api-pr-127-a81f2aa-1ffd"); got != "preview_billing_api_pr_127_a81f2aa_1ffd" {
+		t.Fatalf("short schema name = %q", got)
+	}
+}
+
+func TestRoutingPriorityProbesPastLiveCollisions(t *testing.T) {
+	first, err := routingPriority("acme/billing-api:1:abc", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := routingPriority("acme/billing-api:1:abc", map[int]bool{first: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second == first || second < minRoutingPriority || second >= minRoutingPriority+routingPriorityRange {
+		t.Fatalf("priority after collision = %d, first = %d", second, first)
+	}
+}
+
+func TestConcurrentCreatesRespectCapacityAndUniquePriorities(t *testing.T) {
+	service := newTestService(t)
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	for pr := 1; pr <= 12; pr++ {
+		wg.Add(1)
+		go func(pr int) {
+			defer wg.Done()
+			input := validCreateInput()
+			input.PullRequest = pr
+			_, _, _ = service.Create(ctx, input)
+		}(pr)
+	}
+	wg.Wait()
+	items, err := service.List(ctx, store.Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 3 {
+		t.Fatalf("created %d environments, want the owner quota of 3", len(items))
+	}
+	seen := map[int]bool{}
+	for _, item := range items {
+		if seen[item.RoutingPriority] {
+			t.Fatalf("duplicate routing priority %d", item.RoutingPriority)
+		}
+		seen[item.RoutingPriority] = true
+	}
+}
+
+func TestNewCommitSupersedesOlderPreviewOnceReady(t *testing.T) {
+	service := newTestService(t)
+	ctx := context.Background()
+	var ids []string
+	for _, sha := range []string{"a81f2aa", "b92e3bb", "c03f4cc", "d14a5dd"} {
+		input := validCreateInput()
+		input.CommitSHA = sha
+		input.IdempotencyKey = ""
+		item, _, err := service.Create(ctx, input)
+		if err != nil {
+			t.Fatalf("create %s: %v", sha, err)
+		}
+		ids = append(ids, item.ID)
+		if err := service.ProcessOnce(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := service.ProcessOnce(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, id := range ids {
+		item, err := service.Get(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		latest := i == len(ids)-1
+		if latest && item.Status != environment.StatusReady {
+			t.Fatalf("latest preview status = %s", item.Status)
+		}
+		if !latest && item.Status != environment.StatusDestroyed {
+			t.Fatalf("superseded preview %s status = %s", id, item.Status)
+		}
+	}
+}
+
+type flakyProvider struct {
+	provider.Demo
+	failures int
+	calls    int
+}
+
+func (f *flakyProvider) Provision(ctx context.Context, item *environment.Environment, report provider.Reporter) (provider.ProvisionResult, error) {
+	f.calls++
+	if f.calls <= f.failures {
+		return provider.ProvisionResult{}, fmt.Errorf("transient failure %d", f.calls)
+	}
+	return f.Demo.Provision(ctx, item, report)
+}
+
+func TestFailedProvisionRetriesWithBackoff(t *testing.T) {
+	for _, tc := range []struct {
+		failures int
+		want     environment.Status
+	}{{failures: 2, want: environment.StatusReady}, {failures: 3, want: environment.StatusFailed}} {
+		repository, err := store.NewFileStore("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		flaky := &flakyProvider{Demo: provider.Demo{PreviewDomain: "preview.test"}, failures: tc.failures}
+		service := New(repository, flaky, Config{
+			PreviewDomain: "preview.test", DefaultImage: "demo:latest",
+			Policy:           policy.Policy{DefaultTTL: time.Hour, MaxTTL: time.Hour, MaxCPU: 2048, MaxMemory: 4096, MaxEnvironmentsPerUser: 3, MaxEnvironmentsPerRepo: 3},
+			OperationTimeout: time.Second, WorkerConcurrency: 1, MaxProvisionAttempts: 3,
+		}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		clock := time.Now()
+		service.now = func() time.Time { return clock }
+		ctx := context.Background()
+		item, _, err := service.Create(ctx, validCreateInput())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 5; i++ {
+			if err := service.ProcessOnce(ctx); err != nil {
+				t.Fatal(err)
+			}
+			clock = clock.Add(time.Minute)
+		}
+		got, err := service.Get(ctx, item.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != tc.want || flaky.calls != min(tc.failures+1, 3) {
+			t.Fatalf("failures=%d: status %s after %d calls", tc.failures, got.Status, flaky.calls)
+		}
+		_ = repository.Close()
+	}
+}
+
+func TestDestroyedReplacementDoesNotSupersedeOlderPreview(t *testing.T) {
+	service := newTestService(t)
+	ctx := context.Background()
+	old, _, err := service.Create(ctx, validCreateInput())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.ProcessOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	input := validCreateInput()
+	input.CommitSHA = "b92e3bb"
+	replacement, _, err := service.Create(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.RequestDestroy(ctx, replacement.ID, "cancelled"); err != nil {
+		t.Fatal(err)
+	}
+	ready, err := service.Get(ctx, replacement.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.supersedeOlder(ctx, ready)
+	if got, _ := service.Get(ctx, old.ID); got.DesiredState != environment.DesiredReady {
+		t.Fatalf("older preview desired state = %s", got.DesiredState)
+	}
+}
+
+func TestFailedPreviewsOfSamePullRequestCountTowardQuota(t *testing.T) {
+	service := newTestService(t)
+	ctx := context.Background()
+	for i, sha := range []string{"a81f2aa", "b92e3bb", "c03f4cc"} {
+		input := validCreateInput()
+		input.CommitSHA = sha
+		item, _, err := service.Create(ctx, input)
+		if err != nil {
+			t.Fatalf("create %d: %v", i, err)
+		}
+		if _, err := service.store.Update(ctx, item.ID, func(item *environment.Environment) error {
+			return item.SetStatus(environment.StatusFailed, "simulated failure", time.Now())
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	input := validCreateInput()
+	input.CommitSHA = "d14a5dd"
+	if _, _, err := service.Create(ctx, input); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("create past quota error = %v", err)
+	}
+}
+
+func TestKeepPreviousLeavesOlderPreviewRunning(t *testing.T) {
+	service := newTestService(t)
+	ctx := context.Background()
+	current, _, err := service.Create(ctx, validCreateInput())
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := validCreateInput()
+	input.CommitSHA = "b92e3bb"
+	input.KeepPrevious = true
+	rebuild, _, err := service.Create(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if err := service.ProcessOnce(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []string{current.ID, rebuild.ID} {
+		if item, _ := service.Get(ctx, id); item.Status != environment.StatusReady || item.DesiredState != environment.DesiredReady {
+			t.Fatalf("preview %s status = %s desired = %s", id, item.Status, item.DesiredState)
+		}
 	}
 }

@@ -1,8 +1,10 @@
 package controlplane
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -25,6 +27,7 @@ var (
 	ErrInvalidInput   = errors.New("invalid input")
 	ErrInvalidState   = errors.New("invalid environment state")
 	errNotCandidate   = errors.New("not a lifecycle candidate")
+	errDestroyWanted  = errors.New("destruction requested during provisioning")
 	repositoryPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
 	commitPattern     = regexp.MustCompile(`^[A-Fa-f0-9]{7,64}$`)
 )
@@ -35,6 +38,8 @@ type Config struct {
 	Policy            policy.Policy
 	OperationTimeout  time.Duration
 	WorkerConcurrency int
+	// MaxProvisionAttempts bounds automatic provisioning retries; values below 1 mean 1.
+	MaxProvisionAttempts int
 }
 
 type CreateInput struct {
@@ -47,6 +52,9 @@ type CreateInput struct {
 	TTL            time.Duration
 	Resources      environment.Resources
 	IdempotencyKey string
+	// KeepPrevious leaves earlier previews of the pull request running, e.g. when
+	// rebuilding a commit that is no longer the pull request head.
+	KeepPrevious bool
 }
 
 type Counters struct {
@@ -66,6 +74,10 @@ type Service struct {
 	now       func() time.Time
 	wake      chan struct{}
 	processMu sync.Mutex
+	slots     chan struct{}
+	opsMu     sync.Mutex
+	ops       map[string]struct{}
+	opsWG     sync.WaitGroup
 	counters  Counters
 }
 
@@ -76,9 +88,13 @@ func New(repository store.Store, infrastructure provider.Provider, cfg Config, l
 	if cfg.WorkerConcurrency < 1 {
 		cfg.WorkerConcurrency = 1
 	}
+	if cfg.MaxProvisionAttempts < 1 {
+		cfg.MaxProvisionAttempts = 1
+	}
 	return &Service{
 		store: repository, provider: infrastructure, config: cfg, logger: logger,
 		now: time.Now, wake: make(chan struct{}, 1),
+		slots: make(chan struct{}, cfg.WorkerConcurrency), ops: make(map[string]struct{}),
 	}
 }
 
@@ -111,13 +127,13 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (*environment.E
 		input.TTL = s.config.Policy.DefaultTTL
 	}
 	if input.Resources.CPU == 0 {
-		input.Resources.CPU = 512
+		input.Resources.CPU = cmp.Or(s.config.Policy.DefaultCPU, 512)
 	}
 	if input.Resources.Memory == 0 {
-		input.Resources.Memory = 1024
+		input.Resources.Memory = cmp.Or(s.config.Policy.DefaultMemory, 1024)
 	}
 	if input.Resources.DatabaseMode == "" {
-		input.Resources.DatabaseMode = environment.DatabaseSharedSchema
+		input.Resources.DatabaseMode = cmp.Or(s.config.Policy.DefaultDatabaseMode, environment.DatabaseSharedSchema)
 	}
 	if err := s.config.Policy.ValidateRequest(input.TTL, input.Resources); err != nil {
 		return nil, false, fmt.Errorf("%w: %v", ErrInvalidInput, err)
@@ -145,9 +161,6 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (*environment.E
 			return nil, false, err
 		}
 	}
-	if err := s.config.Policy.ValidateCapacity(existing, input.Owner, input.Repository); err != nil {
-		return nil, false, fmt.Errorf("%w: %v", ErrInvalidInput, err)
-	}
 	now := s.now().UTC()
 	id, err := environmentID(input.Repository, input.PullRequest, input.CommitSHA)
 	if err != nil {
@@ -155,24 +168,21 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (*environment.E
 	}
 	databaseSchema := ""
 	if input.Resources.DatabaseMode == environment.DatabaseSharedSchema {
-		databaseSchema = strings.ReplaceAll("preview_"+id, "-", "_")
-		if len(databaseSchema) > 63 {
-			databaseSchema = strings.TrimRight(databaseSchema[:63], "_")
-		}
+		databaseSchema = previewSchemaName(id)
 	}
 	item := &environment.Environment{
 		ID: id, IdempotencyKey: input.IdempotencyKey, Repository: input.Repository,
 		Branch: input.Branch, CommitSHA: input.CommitSHA, PullRequest: input.PullRequest,
-		Owner: input.Owner, Image: input.Image, Status: environment.StatusRequested,
+		KeepPrevious: input.KeepPrevious, Owner: input.Owner, Image: input.Image, Status: environment.StatusRequested,
 		DesiredState: environment.DesiredReady, StatusMessage: "Environment request accepted",
 		TerraformWorkspace: id, DatabaseSchema: databaseSchema,
-		RoutingPriority: routingPriority(input.IdempotencyKey), Resources: input.Resources,
+		Resources:           input.Resources,
 		CloudResources:      make([]environment.CloudResource, 0),
 		EstimatedHourlyCost: estimateHourlyCost(input.Resources), CreatedAt: now,
 		UpdatedAt: now, ExpiresAt: now.Add(input.TTL), NextAttemptAt: now,
 	}
 	item.AddEvent(item.Status, item.StatusMessage, now)
-	saved, created, err := s.store.Create(ctx, item)
+	saved, created, err := s.store.Create(ctx, item, s.admit)
 	if err != nil {
 		return nil, false, err
 	}
@@ -289,8 +299,9 @@ func (s *Service) RunWorker(ctx context.Context, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	s.logger.Info("lifecycle worker started", "provider", s.provider.Name(), "interval", interval)
+	defer s.opsWG.Wait()
 	for {
-		if err := s.ProcessOnce(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		if err := s.reconcile(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			s.logger.Error("lifecycle reconciliation failed", "error", err)
 		}
 		select {
@@ -306,7 +317,18 @@ func (s *Service) TriggerReconcile() {
 	s.signalWorker()
 }
 
+// ProcessOnce runs one reconciliation pass and waits for the operations it started.
 func (s *Service) ProcessOnce(ctx context.Context) error {
+	if err := s.reconcile(ctx); err != nil {
+		return err
+	}
+	s.opsWG.Wait()
+	return ctx.Err()
+}
+
+// reconcile schedules cleanup and starts lifecycle operations without waiting for them, so
+// one slow Terraform run cannot delay TTL reaping or other environments.
+func (s *Service) reconcile(ctx context.Context) error {
 	if !s.processMu.TryLock() {
 		return nil
 	}
@@ -323,7 +345,7 @@ func (s *Service) ProcessOnce(ctx context.Context) error {
 			}
 			continue
 		}
-		if isInFlight(item.Status) && now.Sub(item.UpdatedAt) > s.config.OperationTimeout {
+		if isInFlight(item.Status) && now.Sub(item.UpdatedAt) > s.config.OperationTimeout && !s.isRunning(item.ID) {
 			_, err := s.store.Update(ctx, item.ID, func(current *environment.Environment) error {
 				if !isInFlight(current.Status) || now.Sub(current.UpdatedAt) <= s.config.OperationTimeout {
 					return errNotCandidate
@@ -344,40 +366,58 @@ func (s *Service) ProcessOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	sem := make(chan struct{}, s.config.WorkerConcurrency)
-	var wg sync.WaitGroup
 	for _, item := range items {
 		if item.NextAttemptAt.After(now) {
 			continue
 		}
 		shouldProvision := item.DesiredState == environment.DesiredReady && item.Status == environment.StatusRequested
-		shouldDestroy := item.DesiredState == environment.DesiredDestroyed && item.Status != environment.StatusDestroyed && item.Status != environment.StatusDestroying && item.Status != environment.StatusFailedCleaned
-		if !shouldProvision && !shouldDestroy {
-			continue
+		shouldDestroy := item.DesiredState == environment.DesiredDestroyed && item.Status != environment.StatusDestroyed && item.Status != environment.StatusDestroying && item.Status != environment.StatusFailedCleaned && !isProvisioning(item.Status)
+		switch {
+		case shouldProvision:
+			s.startOperation(ctx, item.ID, s.processProvision)
+		case shouldDestroy:
+			s.startOperation(ctx, item.ID, s.processDestroy)
 		}
-		item := item
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				return
-			}
-			var operationErr error
-			if shouldProvision {
-				operationErr = s.processProvision(ctx, item.ID)
-			} else {
-				operationErr = s.processDestroy(ctx, item.ID)
-			}
-			if operationErr != nil && !errors.Is(operationErr, errNotCandidate) && !errors.Is(operationErr, context.Canceled) {
-				s.logger.Error("environment operation failed", "environment_id", item.ID, "error", operationErr)
-			}
-		}()
 	}
-	wg.Wait()
 	return ctx.Err()
+}
+
+func (s *Service) isRunning(id string) bool {
+	s.opsMu.Lock()
+	defer s.opsMu.Unlock()
+	_, running := s.ops[id]
+	return running
+}
+
+// startOperation runs at most one operation per environment in this process, bounded by
+// WorkerConcurrency. Completion wakes the worker so follow-up work starts promptly.
+func (s *Service) startOperation(ctx context.Context, id string, run func(context.Context, string) error) {
+	s.opsMu.Lock()
+	if _, running := s.ops[id]; running {
+		s.opsMu.Unlock()
+		return
+	}
+	s.ops[id] = struct{}{}
+	s.opsMu.Unlock()
+	s.opsWG.Add(1)
+	go func() {
+		defer s.opsWG.Done()
+		defer func() {
+			s.opsMu.Lock()
+			delete(s.ops, id)
+			s.opsMu.Unlock()
+			s.signalWorker()
+		}()
+		select {
+		case s.slots <- struct{}{}:
+			defer func() { <-s.slots }()
+		case <-ctx.Done():
+			return
+		}
+		if err := run(ctx, id); err != nil && !errors.Is(err, errNotCandidate) && !errors.Is(err, context.Canceled) {
+			s.logger.Error("environment operation failed", "environment_id", id, "error", err)
+		}
+	}()
 }
 
 func (s *Service) processProvision(parent context.Context, id string) error {
@@ -400,11 +440,20 @@ func (s *Service) processProvision(parent context.Context, id string) error {
 	started := time.Now()
 	reporter := func(status environment.Status, message string) error {
 		_, err := s.store.Update(ctx, id, func(item *environment.Environment) error {
+			if item.DesiredState == environment.DesiredDestroyed {
+				return errDestroyWanted
+			}
 			return item.SetStatus(status, message, s.now().UTC())
 		})
 		return err
 	}
 	result, err := s.provider.Provision(ctx, claimed, reporter)
+	if errors.Is(err, errDestroyWanted) {
+		_, updateErr := s.store.Update(parent, id, func(item *environment.Environment) error {
+			return item.SetStatus(environment.StatusFailed, "Provisioning stopped because destruction was requested", s.now().UTC())
+		})
+		return updateErr
+	}
 	if err != nil {
 		s.counters.provisionFailed.Add(1)
 		_, updateErr := s.store.Update(parent, id, func(item *environment.Environment) error {
@@ -413,14 +462,21 @@ func (s *Service) processProvision(parent context.Context, id string) error {
 				return transitionErr
 			}
 			item.LastError = truncate(err.Error(), 4000)
-			return nil
+			if item.DesiredState != environment.DesiredReady || item.ProvisionAttempts >= s.config.MaxProvisionAttempts {
+				return nil
+			}
+			// Terraform apply is idempotent against the same workspace, so a retry resumes from
+			// whatever the failed attempt created.
+			backoff := retryBackoff(item.ProvisionAttempts)
+			item.NextAttemptAt = now.Add(backoff)
+			return item.SetStatus(environment.StatusRequested, fmt.Sprintf("Retrying provisioning in %s (attempt %d of %d)", backoff, item.ProvisionAttempts+1, s.config.MaxProvisionAttempts), now)
 		})
 		if updateErr != nil {
 			return errors.Join(err, updateErr)
 		}
 		return err
 	}
-	_, err = s.store.Update(parent, id, func(item *environment.Environment) error {
+	ready, err := s.store.Update(parent, id, func(item *environment.Environment) error {
 		now := s.now().UTC()
 		if err := item.SetStatus(environment.StatusReady, "Preview environment is ready", now); err != nil {
 			return err
@@ -435,14 +491,40 @@ func (s *Service) processProvision(parent context.Context, id string) error {
 	if err == nil {
 		s.counters.provisionSucceeded.Add(1)
 		s.logger.Info("environment ready", "environment_id", id, "duration", time.Since(started))
+		s.supersedeOlder(parent, ready)
 	}
 	return err
+}
+
+// supersedeOlder retires previews of earlier commits on the same pull request once the
+// newer one is ready, so reviewers keep a working preview while the replacement rolls out.
+func (s *Service) supersedeOlder(ctx context.Context, ready *environment.Environment) {
+	if ready.DesiredState != environment.DesiredReady || ready.KeepPrevious {
+		return
+	}
+	items, err := s.store.List(ctx, store.Filter{Repository: ready.Repository})
+	if err != nil {
+		s.logger.Error("list superseded environments", "environment_id", ready.ID, "error", err)
+		return
+	}
+	for _, item := range items {
+		if !samePullRequest(item, ready) || item.ID == ready.ID || item.DesiredState != environment.DesiredReady || !item.CreatedAt.Before(ready.CreatedAt) {
+			continue
+		}
+		if _, err := s.RequestDestroy(ctx, item.ID, "Superseded by "+ready.ID); err != nil {
+			s.logger.Error("destroy superseded environment", "environment_id", item.ID, "error", err)
+		}
+	}
+}
+
+func samePullRequest(a, b *environment.Environment) bool {
+	return a.PullRequest > 0 && a.PullRequest == b.PullRequest && a.Repository == b.Repository
 }
 
 func (s *Service) processDestroy(parent context.Context, id string) error {
 	now := s.now().UTC()
 	claimed, err := s.store.Update(parent, id, func(item *environment.Environment) error {
-		if item.DesiredState != environment.DesiredDestroyed || item.Status == environment.StatusDestroyed || item.Status == environment.StatusDestroying || item.NextAttemptAt.After(now) {
+		if item.DesiredState != environment.DesiredDestroyed || item.Status == environment.StatusDestroyed || item.Status == environment.StatusDestroying || isProvisioning(item.Status) || item.NextAttemptAt.After(now) {
 			return errNotCandidate
 		}
 		if err := item.SetStatus(environment.StatusDestroying, "Destroying cloud resources and isolated data", now); err != nil {
@@ -547,6 +629,18 @@ func environmentID(repository string, pullRequest int, commitSHA string) (string
 	return strings.Trim(base, "-") + "-" + hex.EncodeToString(random), nil
 }
 
+// previewSchemaName fits PostgreSQL's 63-byte identifier limit; truncated names end in a
+// hash of the full ID so environments that share a long prefix cannot share a schema.
+func previewSchemaName(id string) string {
+	name := strings.ReplaceAll("preview_"+id, "-", "_")
+	if len(name) <= 63 {
+		return name
+	}
+	sum := sha256.Sum256([]byte(id))
+	suffix := "_" + hex.EncodeToString(sum[:])[:12]
+	return strings.TrimRight(name[:63-len(suffix)], "_") + suffix
+}
+
 func sanitizeSlug(value string) string {
 	value = strings.ToLower(value)
 	var b strings.Builder
@@ -564,10 +658,49 @@ func sanitizeSlug(value string) string {
 	return strings.Trim(b.String(), "-")
 }
 
-func routingPriority(key string) int {
+// admit enforces capacity and assigns a listener priority that no live environment holds;
+// the store runs it atomically with the insert.
+func (s *Service) admit(active []*environment.Environment, candidate *environment.Environment) error {
+	// A ready preview of the same pull request is retired once the candidate is ready, so it
+	// does not count against the quota that would otherwise block every new commit. Failed or
+	// in-flight previews still count, so failing commits cannot pile up outside the quota.
+	counted := make([]*environment.Environment, 0, len(active))
+	for _, item := range active {
+		if candidate.KeepPrevious || !samePullRequest(item, candidate) || item.Status != environment.StatusReady {
+			counted = append(counted, item)
+		}
+	}
+	if err := s.config.Policy.ValidateCapacity(counted, candidate.Owner, candidate.Repository); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	used := make(map[int]bool, len(active))
+	for _, item := range active {
+		used[item.RoutingPriority] = true
+	}
+	priority, err := routingPriority(candidate.IdempotencyKey, used)
+	if err != nil {
+		return err
+	}
+	candidate.RoutingPriority = priority
+	return nil
+}
+
+const (
+	minRoutingPriority   = 1000
+	routingPriorityRange = 48000
+)
+
+func routingPriority(key string, used map[int]bool) (int, error) {
 	hash := fnv.New32a()
 	_, _ = hash.Write([]byte(key))
-	return 1000 + int(hash.Sum32()%48000)
+	start := int(hash.Sum32() % routingPriorityRange)
+	for offset := 0; offset < routingPriorityRange; offset++ {
+		priority := minRoutingPriority + (start+offset)%routingPriorityRange
+		if !used[priority] {
+			return priority, nil
+		}
+	}
+	return 0, fmt.Errorf("%w: no free listener rule priority", ErrInvalidInput)
 }
 
 func estimateHourlyCost(resources environment.Resources) float64 {
@@ -588,7 +721,13 @@ func retryBackoff(attempt int) time.Duration {
 }
 
 func isInFlight(status environment.Status) bool {
-	return status == environment.StatusPlanning || status == environment.StatusProvisioning || status == environment.StatusHealthCheck || status == environment.StatusDestroying
+	return isProvisioning(status) || status == environment.StatusDestroying
+}
+
+// isProvisioning reports whether a provision operation owns the environment. Destroy waits
+// for it to stop, because a concurrent destroy could finish before apply creates resources.
+func isProvisioning(status environment.Status) bool {
+	return status == environment.StatusPlanning || status == environment.StatusProvisioning || status == environment.StatusHealthCheck
 }
 
 func truncate(value string, limit int) string {
