@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -103,6 +104,15 @@ func (t Terraform) Destroy(ctx context.Context, item *environment.Environment, _
 	if _, err := t.run(ctx, item.ID, t.initArgs()...); err != nil {
 		return fmt.Errorf("terraform init: %w", err)
 	}
+	exists, err := t.workspaceExists(ctx, item.ID, item.TerraformWorkspace)
+	if err != nil {
+		return fmt.Errorf("list workspaces: %w", err)
+	}
+	if !exists {
+		// Provisioning failed before the workspace was created, or an earlier destroy already
+		// deleted it; there is no state left to destroy.
+		return t.removeDataDirectory(item.ID)
+	}
 	if _, err := t.run(ctx, item.ID, "workspace", "select", item.TerraformWorkspace); err != nil {
 		return fmt.Errorf("select workspace: %w", err)
 	}
@@ -122,6 +132,19 @@ func (t Terraform) Destroy(ctx context.Context, item *environment.Environment, _
 	_, _ = t.run(ctx, item.ID, "workspace", "select", "default")
 	_, _ = t.run(ctx, item.ID, "workspace", "delete", item.TerraformWorkspace)
 	return t.removeDataDirectory(item.ID)
+}
+
+func (t Terraform) workspaceExists(ctx context.Context, id, workspace string) (bool, error) {
+	output, err := t.run(ctx, id, "workspace", "list")
+	if err != nil {
+		return false, err
+	}
+	for _, line := range strings.Split(output, "\n") {
+		if strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "*")) == workspace {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (t Terraform) validate(id string) error {
@@ -193,15 +216,17 @@ func (t Terraform) run(ctx context.Context, id string, args ...string) (string, 
 		"TF_IN_AUTOMATION=1",
 		"TF_INPUT=0",
 	)
-	output, err := command.CombinedOutput()
-	if err != nil {
-		message := strings.TrimSpace(string(output))
+	// Keep stderr out of the returned output: warnings would corrupt `output -json`.
+	var stdout, stderr bytes.Buffer
+	command.Stdout, command.Stderr = &stdout, &stderr
+	if err := command.Run(); err != nil {
+		message := strings.TrimSpace(stdout.String() + "\n" + stderr.String())
 		if len(message) > 4000 {
 			message = message[len(message)-4000:]
 		}
 		return "", fmt.Errorf("%w: %s", err, message)
 	}
-	return string(output), nil
+	return stdout.String(), nil
 }
 
 func (t Terraform) environmentDataDirectory(id string) (string, error) {

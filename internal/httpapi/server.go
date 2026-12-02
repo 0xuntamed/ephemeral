@@ -19,9 +19,20 @@ import (
 )
 
 type Server struct {
-	service *controlplane.Service
-	apiKey  string
-	logger  *slog.Logger
+	service        *controlplane.Service
+	apiKey         string
+	demoPreviews   bool
+	allowedOrigins map[string]bool
+	logger         *slog.Logger
+}
+
+type Options struct {
+	APIKey string
+	// AllowedOrigins lists browser origins allowed to call the API cross-origin. The bundled
+	// dashboard proxies /api from its own origin and needs none.
+	AllowedOrigins []string
+	// DemoPreviews serves the simulated /preview pages. Only the demo provider needs them.
+	DemoPreviews bool
 }
 
 var demoPreviewPage = template.Must(template.New("preview").Parse(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{.ID}} preview</title><style>body{font-family:system-ui;margin:0;background:#07110e;color:#e7f9f0;display:grid;min-height:100vh;place-items:center}.card{width:min(680px,calc(100% - 48px));background:#10221c;border:1px solid #2b4b40;border-radius:24px;padding:36px;box-shadow:0 30px 80px #0008}.eyebrow{color:#7be0b6;text-transform:uppercase;letter-spacing:.14em;font-weight:700;font-size:12px}h1{font-size:clamp(34px,7vw,64px);line-height:1;margin:18px 0}.pill{display:inline-flex;padding:8px 12px;border-radius:999px;background:#18372d;color:#9ff4cf}dl{display:grid;grid-template-columns:max-content 1fr;gap:12px 24px;margin-top:30px}dt{color:#90aa9f}dd{margin:0;font-family:ui-monospace,monospace;overflow-wrap:anywhere}</style></head><body><main class="card"><div class="eyebrow">Local lifecycle simulator</div><h1>Preview is ready.</h1><span class="pill">Healthy · isolated control-plane record</span><dl><dt>Environment</dt><dd>{{.ID}}</dd><dt>Repository</dt><dd>{{.Repository}}</dd><dt>Branch</dt><dd>{{.Branch}}</dd><dt>Database schema</dt><dd>{{.DatabaseSchema}}</dd></dl></main></body></html>`))
@@ -35,6 +46,8 @@ type createRequest struct {
 	Image       string                `json:"image"`
 	TTL         string                `json:"ttl"`
 	Resources   environment.Resources `json:"resources"`
+	// SupersedePrevious defaults to true; false keeps earlier previews of the pull request.
+	SupersedePrevious *bool `json:"supersede_previous"`
 }
 
 type extendRequest struct {
@@ -48,8 +61,11 @@ type errorResponse struct {
 	} `json:"error"`
 }
 
-func New(service *controlplane.Service, apiKey string, logger *slog.Logger) http.Handler {
-	server := &Server{service: service, apiKey: strings.TrimSpace(apiKey), logger: logger}
+func New(service *controlplane.Service, options Options, logger *slog.Logger) http.Handler {
+	server := &Server{service: service, apiKey: strings.TrimSpace(options.APIKey), demoPreviews: options.DemoPreviews, allowedOrigins: map[string]bool{}, logger: logger}
+	for _, origin := range options.AllowedOrigins {
+		server.allowedOrigins[strings.TrimRight(origin, "/")] = true
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", server.health)
 	mux.HandleFunc("GET /readyz", server.ready)
@@ -61,8 +77,10 @@ func New(service *controlplane.Service, apiKey string, logger *slog.Logger) http
 	mux.HandleFunc("POST /api/v1/environments/{id}/extend", server.extendEnvironment)
 	mux.HandleFunc("POST /api/v1/environments/{id}/retry", server.retryEnvironment)
 	mux.HandleFunc("POST /api/v1/reconcile", server.reconcile)
-	mux.HandleFunc("GET /preview/{id}", server.demoPreview)
-	mux.HandleFunc("GET /preview/{id}/healthz", server.demoPreviewHealth)
+	if server.demoPreviews {
+		mux.HandleFunc("GET /preview/{id}", server.demoPreview)
+		mux.HandleFunc("GET /preview/{id}/healthz", server.demoPreviewHealth)
+	}
 	mux.HandleFunc("GET /", func(writer http.ResponseWriter, request *http.Request) {
 		writeJSON(writer, http.StatusOK, map[string]any{
 			"name":   "ephemeral environment control plane",
@@ -152,6 +170,7 @@ func (s *Server) createEnvironment(writer http.ResponseWriter, request *http.Req
 		PullRequest: body.PullRequest, Owner: body.Owner, Image: body.Image,
 		TTL: ttl, Resources: body.Resources,
 		IdempotencyKey: strings.TrimSpace(request.Header.Get("Idempotency-Key")),
+		KeepPrevious:   body.SupersedePrevious != nil && !*body.SupersedePrevious,
 	})
 	if err != nil {
 		s.writeServiceError(writer, err)
@@ -233,7 +252,7 @@ func (s *Server) writeServiceError(writer http.ResponseWriter, err error) {
 
 func (s *Server) authenticate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if s.apiKey == "" || request.URL.Path == "/healthz" || request.URL.Path == "/readyz" || request.URL.Path == "/" || strings.HasPrefix(request.URL.Path, "/preview/") {
+		if s.apiKey == "" || request.URL.Path == "/healthz" || request.URL.Path == "/readyz" || request.URL.Path == "/" || (s.demoPreviews && strings.HasPrefix(request.URL.Path, "/preview/")) {
 			next.ServeHTTP(writer, request)
 			return
 		}
@@ -249,7 +268,13 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 
 func (s *Server) cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		writer.Header().Set("Access-Control-Allow-Origin", "*")
+		origin := request.Header.Get("Origin")
+		if origin == "" || !s.allowedOrigins[origin] {
+			next.ServeHTTP(writer, request)
+			return
+		}
+		writer.Header().Set("Access-Control-Allow-Origin", origin)
+		writer.Header().Add("Vary", "Origin")
 		writer.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key")
 		writer.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 		if request.Method == http.MethodOptions {

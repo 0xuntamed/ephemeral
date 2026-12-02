@@ -40,36 +40,88 @@ func NewPostgresStore(ctx context.Context, databaseURL string) (*PostgresStore, 
 	return &PostgresStore{db: db}, nil
 }
 
-func (s *PostgresStore) Create(ctx context.Context, candidate *environment.Environment) (*environment.Environment, bool, error) {
+// createLockKey serializes admissions across controller processes so capacity limits and
+// routing priorities are checked against every committed environment.
+const createLockKey int64 = 0x657068656d657261
+
+type querier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func (s *PostgresStore) Create(ctx context.Context, candidate *environment.Environment, admit Admit) (*environment.Environment, bool, error) {
 	if err := candidate.Validate(); err != nil {
 		return nil, false, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, createLockKey); err != nil {
+		return nil, false, fmt.Errorf("lock environment admission: %w", err)
+	}
+	var existing []byte
+	err = tx.QueryRowContext(ctx, `SELECT document FROM environments WHERE idempotency_key=$1`, candidate.IdempotencyKey).Scan(&existing)
+	if err == nil {
+		item, err := decodeEnvironment(existing)
+		return item, false, err
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, false, fmt.Errorf("lookup idempotency key: %w", err)
+	}
+	if admit != nil {
+		active, err := queryEnvironments(ctx, tx, `SELECT document FROM environments WHERE status NOT IN ('DESTROYED', 'FAILED_CLEANED')`)
+		if err != nil {
+			return nil, false, err
+		}
+		candidate = candidate.Clone()
+		if err := admit(active, candidate); err != nil {
+			return nil, false, err
+		}
+		if err := candidate.Validate(); err != nil {
+			return nil, false, err
+		}
 	}
 	document, err := json.Marshal(candidate)
 	if err != nil {
 		return nil, false, err
 	}
-	result, err := s.db.ExecContext(ctx, `
+	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO environments (
 			id, idempotency_key, status, desired_state, repository, owner,
 			pull_request, expires_at, created_at, updated_at, document
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-		ON CONFLICT (idempotency_key) DO NOTHING`,
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
 		candidate.ID, candidate.IdempotencyKey, candidate.Status, candidate.DesiredState,
 		candidate.Repository, candidate.Owner, candidate.PullRequest, candidate.ExpiresAt,
 		candidate.CreatedAt, candidate.UpdatedAt, document,
-	)
-	if err != nil {
+	); err != nil {
 		return nil, false, fmt.Errorf("insert environment: %w", err)
 	}
-	rows, err := result.RowsAffected()
-	if err != nil {
+	if err := tx.Commit(); err != nil {
 		return nil, false, err
 	}
-	if rows == 1 {
-		return candidate.Clone(), true, nil
+	return candidate.Clone(), true, nil
+}
+
+func queryEnvironments(ctx context.Context, db querier, query string, args ...any) ([]*environment.Environment, error) {
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list environments: %w", err)
 	}
-	existing, err := s.getByIdempotencyKey(ctx, candidate.IdempotencyKey)
-	return existing, false, err
+	defer rows.Close()
+	items := make([]*environment.Environment, 0)
+	for rows.Next() {
+		var document []byte
+		if err := rows.Scan(&document); err != nil {
+			return nil, err
+		}
+		item, err := decodeEnvironment(document)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
 }
 
 func (s *PostgresStore) getByIdempotencyKey(ctx context.Context, key string) (*environment.Environment, error) {
@@ -112,24 +164,7 @@ func (s *PostgresStore) List(ctx context.Context, filter Filter) ([]*environment
 		query += fmt.Sprintf(" AND lower(owner)=lower($%d)", len(args))
 	}
 	query += ` ORDER BY created_at DESC`
-	rows, err := s.db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, fmt.Errorf("list environments: %w", err)
-	}
-	defer rows.Close()
-	items := make([]*environment.Environment, 0)
-	for rows.Next() {
-		var document []byte
-		if err := rows.Scan(&document); err != nil {
-			return nil, err
-		}
-		item, err := decodeEnvironment(document)
-		if err != nil {
-			return nil, err
-		}
-		items = append(items, item)
-	}
-	return items, rows.Err()
+	return queryEnvironments(ctx, s.db, query, args...)
 }
 
 func (s *PostgresStore) Update(ctx context.Context, id string, mutate func(*environment.Environment) error) (*environment.Environment, error) {
@@ -161,9 +196,9 @@ func (s *PostgresStore) Update(ctx context.Context, id string, mutate func(*envi
 	}
 	result, err := tx.ExecContext(ctx, `
 		UPDATE environments SET status=$2, desired_state=$3, repository=$4, owner=$5,
-		pull_request=$6, expires_at=$7, updated_at=$8, document=$9 WHERE id=$1`,
+		pull_request=$6, expires_at=$7, updated_at=$8, document=$9, idempotency_key=$10 WHERE id=$1`,
 		item.ID, item.Status, item.DesiredState, item.Repository, item.Owner,
-		item.PullRequest, item.ExpiresAt, item.UpdatedAt, document,
+		item.PullRequest, item.ExpiresAt, item.UpdatedAt, document, item.IdempotencyKey,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("update environment: %w", err)

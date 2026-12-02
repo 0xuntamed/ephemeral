@@ -86,7 +86,8 @@ curl -X POST http://localhost:8080/api/v1/environments \
     "owner": "bilal",
     "image": "demo-service:latest",
     "ttl": "6h",
-    "resources": {"cpu": 512, "memory": 1024, "database_mode": "shared-schema"}
+    "resources": {"cpu": 512, "memory": 1024, "database_mode": "shared-schema"},
+    "supersede_previous": true
   }'
 ```
 
@@ -125,12 +126,16 @@ The included platform Terraform is a cost-conscious reference baseline: Fargate 
 | `PREVIEW_DATABASE_URL` | empty | Shared application PostgreSQL used for isolated schemas |
 | `PROVIDER` | `demo` | `demo` or `terraform` |
 | `PREVIEW_DOMAIN` | `preview.localhost` | Production wildcard preview domain |
+| `POLICY_FILE` | empty (`/app/policies/environment-policy.yaml` in the image) | YAML policy whose values replace the built-in defaults below; environment variables override it |
 | `DEFAULT_TTL` / `MAX_TTL` | `6h` / `24h` | Lifecycle policy |
+| `DEFAULT_CPU` / `DEFAULT_MEMORY` / `DEFAULT_DATABASE_MODE` | `512` / `1024` / `shared-schema` | Resources for requests that omit them |
 | `MAX_ENVIRONMENTS_PER_USER` | `3` | Active environment quota per owner |
 | `MAX_ENVIRONMENTS_PER_REPO` | `10` | Active environment quota per repository |
 | `WORKER_CONCURRENCY` | `4` | Parallel lifecycle operations |
 | `OPERATION_TIMEOUT` | `20m` | Provision/destroy lease and deadline |
-| `EPHEMERAL_API_KEY` | empty | Optional bearer token for API/metrics |
+| `MAX_PROVISION_ATTEMPTS` | `3` | Provisioning attempts, with exponential backoff, before an environment stays `FAILED` |
+| `EPHEMERAL_API_KEY` | empty | Bearer token for API/metrics; required with `PROVIDER=terraform`. The dashboard prompts for it and keeps it in session storage |
+| `CORS_ALLOWED_ORIGINS` | empty | Comma-separated browser origins allowed to call the API cross-origin; the bundled dashboard is same-origin and needs none |
 | `TERRAFORM_BACKEND_CONFIG` | empty | Absolute or relative S3 backend config path |
 
 See [.env.example](.env.example) for every setting.

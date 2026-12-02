@@ -23,6 +23,10 @@ func main() {
 		logger.Error("load configuration", "error", err)
 		os.Exit(1)
 	}
+	if err := cfg.ValidateAPI(); err != nil {
+		logger.Error("load configuration", "error", err)
+		os.Exit(1)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	service, repository, err := app.Build(ctx, cfg, logger)
@@ -35,9 +39,9 @@ func main() {
 		go service.RunWorker(ctx, cfg.WorkerInterval)
 	}
 	server := &http.Server{
-		Addr: cfg.ListenAddress, Handler: httpapi.New(service, cfg.APIKey, logger),
+		Addr: cfg.ListenAddress, Handler: httpapi.New(service, httpapi.Options{APIKey: cfg.APIKey, AllowedOrigins: cfg.CORSAllowedOrigins, DemoPreviews: cfg.Provider == "demo"}, logger),
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
-		WriteTimeout: 30 * time.Minute, IdleTimeout: 60 * time.Second,
+		WriteTimeout: time.Minute, IdleTimeout: 60 * time.Second,
 	}
 	go func() {
 		logger.Info("api listening", "address", cfg.ListenAddress, "provider", cfg.Provider)

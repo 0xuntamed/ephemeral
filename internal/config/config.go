@@ -14,11 +14,15 @@ type Config struct {
 	PreviewDatabaseURL     string
 	FileStorePath          string
 	APIKey                 string
+	CORSAllowedOrigins     []string
 	Provider               string
 	PreviewDomain          string
 	DefaultImage           string
 	DefaultTTL             time.Duration
 	MaxTTL                 time.Duration
+	DefaultCPU             int
+	DefaultMemory          int
+	DefaultDatabaseMode    string
 	MaxEnvironmentsPerUser int
 	MaxEnvironmentsPerRepo int
 	MaxCPU                 int
@@ -26,6 +30,7 @@ type Config struct {
 	WorkerEnabled          bool
 	WorkerInterval         time.Duration
 	WorkerConcurrency      int
+	MaxProvisionAttempts   int
 	OperationTimeout       time.Duration
 	DemoStageDelay         time.Duration
 	DemoPreviewBaseURL     string
@@ -42,6 +47,7 @@ func Load() (Config, error) {
 		PreviewDatabaseURL:     strings.TrimSpace(os.Getenv("PREVIEW_DATABASE_URL")),
 		FileStorePath:          env("FILE_STORE_PATH", "data/environments.json"),
 		APIKey:                 strings.TrimSpace(os.Getenv("EPHEMERAL_API_KEY")),
+		CORSAllowedOrigins:     list("CORS_ALLOWED_ORIGINS"),
 		Provider:               strings.ToLower(env("PROVIDER", "demo")),
 		PreviewDomain:          env("PREVIEW_DOMAIN", "preview.localhost"),
 		DefaultImage:           env("DEFAULT_IMAGE", "demo-service:latest"),
@@ -51,13 +57,31 @@ func Load() (Config, error) {
 		TerraformBackendConfig: strings.TrimSpace(os.Getenv("TERRAFORM_BACKEND_CONFIG")),
 		DemoPreviewBaseURL:     env("DEMO_PREVIEW_BASE_URL", "http://localhost:8080/preview"),
 	}
-	var err error
-	if cfg.DefaultTTL, err = duration("DEFAULT_TTL", 6*time.Hour); err != nil {
+	file, err := loadPolicyFile(strings.TrimSpace(os.Getenv("POLICY_FILE")))
+	if err != nil {
 		return Config{}, err
 	}
-	if cfg.MaxTTL, err = duration("MAX_TTL", 24*time.Hour); err != nil {
+	defaultTTL, err := orDuration(file.Environment.TTL, 6*time.Hour)
+	if err != nil {
 		return Config{}, err
 	}
+	maxTTL, err := orDuration(file.Environment.MaxTTL, 24*time.Hour)
+	if err != nil {
+		return Config{}, err
+	}
+	if cfg.DefaultTTL, err = duration("DEFAULT_TTL", defaultTTL); err != nil {
+		return Config{}, err
+	}
+	if cfg.MaxTTL, err = duration("MAX_TTL", maxTTL); err != nil {
+		return Config{}, err
+	}
+	if cfg.DefaultCPU, err = integer("DEFAULT_CPU", orInt(file.Compute.CPU, 512)); err != nil {
+		return Config{}, err
+	}
+	if cfg.DefaultMemory, err = integer("DEFAULT_MEMORY", orInt(file.Compute.Memory, 1024)); err != nil {
+		return Config{}, err
+	}
+	cfg.DefaultDatabaseMode = env("DEFAULT_DATABASE_MODE", orString(file.Database.Mode, "shared-schema"))
 	if cfg.WorkerInterval, err = duration("WORKER_INTERVAL", 2*time.Second); err != nil {
 		return Config{}, err
 	}
@@ -67,19 +91,22 @@ func Load() (Config, error) {
 	if cfg.DemoStageDelay, err = duration("DEMO_STAGE_DELAY", 600*time.Millisecond); err != nil {
 		return Config{}, err
 	}
-	if cfg.MaxEnvironmentsPerUser, err = integer("MAX_ENVIRONMENTS_PER_USER", 3); err != nil {
+	if cfg.MaxEnvironmentsPerUser, err = integer("MAX_ENVIRONMENTS_PER_USER", orInt(file.Limits.MaxEnvironmentsPerUser, 3)); err != nil {
 		return Config{}, err
 	}
-	if cfg.MaxEnvironmentsPerRepo, err = integer("MAX_ENVIRONMENTS_PER_REPO", 10); err != nil {
+	if cfg.MaxEnvironmentsPerRepo, err = integer("MAX_ENVIRONMENTS_PER_REPO", orInt(file.Limits.MaxEnvironmentsPerRepo, 10)); err != nil {
 		return Config{}, err
 	}
-	if cfg.MaxCPU, err = integer("MAX_CPU", 2048); err != nil {
+	if cfg.MaxCPU, err = integer("MAX_CPU", orInt(file.Compute.MaxCPU, 2048)); err != nil {
 		return Config{}, err
 	}
-	if cfg.MaxMemory, err = integer("MAX_MEMORY", 4096); err != nil {
+	if cfg.MaxMemory, err = integer("MAX_MEMORY", orInt(file.Compute.MaxMemory, 4096)); err != nil {
 		return Config{}, err
 	}
 	if cfg.WorkerConcurrency, err = integer("WORKER_CONCURRENCY", 4); err != nil {
+		return Config{}, err
+	}
+	if cfg.MaxProvisionAttempts, err = integer("MAX_PROVISION_ATTEMPTS", 3); err != nil {
 		return Config{}, err
 	}
 	if cfg.WorkerEnabled, err = boolean("RUN_WORKER", true); err != nil {
@@ -88,10 +115,26 @@ func Load() (Config, error) {
 	if cfg.DefaultTTL <= 0 || cfg.MaxTTL < cfg.DefaultTTL {
 		return Config{}, fmt.Errorf("MAX_TTL must be greater than or equal to DEFAULT_TTL")
 	}
+	if cfg.DefaultCPU > cfg.MaxCPU || cfg.DefaultMemory > cfg.MaxMemory {
+		return Config{}, fmt.Errorf("default cpu and memory must not exceed their maximums")
+	}
+	if cfg.DefaultDatabaseMode != "shared-schema" && cfg.DefaultDatabaseMode != "none" {
+		return Config{}, fmt.Errorf("DEFAULT_DATABASE_MODE must be shared-schema or none")
+	}
 	if cfg.Provider != "demo" && cfg.Provider != "terraform" {
 		return Config{}, fmt.Errorf("PROVIDER must be demo or terraform")
 	}
 	return cfg, nil
+}
+
+// ValidateAPI rejects configuration that would serve infrastructure-changing endpoints
+// without authentication. Load does not enforce it: the standalone worker serves no HTTP
+// and should not need the API secret.
+func (c Config) ValidateAPI() error {
+	if c.Provider == "terraform" && c.APIKey == "" {
+		return fmt.Errorf("EPHEMERAL_API_KEY is required when PROVIDER=terraform; without it anyone who can reach the API can create and destroy cloud infrastructure")
+	}
+	return nil
 }
 
 func env(key, fallback string) string {
@@ -99,6 +142,16 @@ func env(key, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+func list(key string) []string {
+	var values []string
+	for _, value := range strings.Split(os.Getenv(key), ",") {
+		if value = strings.TrimSpace(value); value != "" {
+			values = append(values, value)
+		}
+	}
+	return values
 }
 
 func duration(key string, fallback time.Duration) (time.Duration, error) {

@@ -14,12 +14,19 @@ import (
 var safeSchemaName = regexp.MustCompile(`^[a-z][a-z0-9_]{2,62}$`)
 
 type databaseSchemas struct {
-	provider    Provider
-	databaseURL string
+	provider Provider
+	db       *sql.DB
+	openErr  error
 }
 
+// WithDatabaseSchemas shares one connection pool across all schema operations; sql.Open does
+// not connect, so an unreachable database surfaces on the first create or drop.
 func WithDatabaseSchemas(infrastructure Provider, databaseURL string) Provider {
-	return &databaseSchemas{provider: infrastructure, databaseURL: databaseURL}
+	db, err := sql.Open("pgx", databaseURL)
+	if err == nil {
+		db.SetMaxOpenConns(4)
+	}
+	return &databaseSchemas{provider: infrastructure, db: db, openErr: err}
 }
 
 func (d *databaseSchemas) Name() string { return d.provider.Name() + "+postgres-schema" }
@@ -66,11 +73,9 @@ func (d *databaseSchemas) drop(ctx context.Context, schema string) error {
 }
 
 func (d *databaseSchemas) execute(ctx context.Context, statement string) error {
-	db, err := sql.Open("pgx", d.databaseURL)
-	if err != nil {
-		return err
+	if d.openErr != nil {
+		return d.openErr
 	}
-	defer db.Close()
-	_, err = db.ExecContext(ctx, statement)
+	_, err := d.db.ExecContext(ctx, statement)
 	return err
 }

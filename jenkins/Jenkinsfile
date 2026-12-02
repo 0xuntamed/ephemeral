@@ -66,7 +66,23 @@ pipeline {
     stage('Request preview') {
       when { expression { params.PR_ACTION == 'deploy' } }
       steps {
-        withCredentials([string(credentialsId: 'ephemeral-controller-token', variable: 'CONTROLLER_TOKEN')]) {
+        withCredentials([
+          string(credentialsId: 'ephemeral-controller-token', variable: 'CONTROLLER_TOKEN'),
+          string(credentialsId: 'github-token', variable: 'GITHUB_TOKEN')
+        ]) {
+          script {
+            // A build retires older previews unless it provably does not contain the pull request
+            // head (a rebuild of an old commit). If the head cannot be read, keep replacing so
+            // retained previews cannot fill the quota.
+            env.SUPERSEDE_PREVIOUS = (sh(returnStatus: true, script: '''
+              head_sha=$(curl --fail --silent --show-error \
+                -H "Authorization: Bearer $GITHUB_TOKEN" \
+                -H "Accept: application/vnd.github+json" \
+                "$GITHUB_API_URL/repos/$REPOSITORY/pulls/$CHANGE_ID" | jq -r '.head.sha // empty')
+              [ -n "$head_sha" ] || exit 0
+              git merge-base --is-ancestor "$head_sha" HEAD 2>/dev/null
+            ''') == 0).toString()
+          }
           writeJSON file: 'environment-request.json', json: [
             repository: params.REPOSITORY,
             branch: env.CHANGE_BRANCH ?: env.BRANCH_NAME,
@@ -75,7 +91,8 @@ pipeline {
             owner: env.CHANGE_AUTHOR ?: 'jenkins',
             image: env.IMAGE_URI,
             ttl: params.PREVIEW_TTL,
-            resources: [cpu: 512, memory: 1024, database_mode: 'shared-schema']
+            resources: [cpu: 512, memory: 1024, database_mode: 'shared-schema'],
+            supersede_previous: env.SUPERSEDE_PREVIOUS == 'true'
           ]
           sh '''
             curl --fail-with-body --silent --show-error \
@@ -107,6 +124,9 @@ pipeline {
               def item = readJSON text: response.content
               if (item.status in ['FAILED', 'ORPHANED']) {
                 error("Preview provisioning failed: ${item.last_error}")
+              }
+              if (item.desired_state == 'DESTROYED') {
+                error("Preview ${item.id} is being torn down (status ${item.status}); re-run this build once cleanup finishes.")
               }
               if (item.status == 'READY') {
                 env.PREVIEW_URL = item.preview_url
