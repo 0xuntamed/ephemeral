@@ -35,9 +35,13 @@ func main() {
 		os.Exit(1)
 	}
 	defer repository.Close()
-	if cfg.WorkerEnabled {
-		go service.RunWorker(ctx, cfg.WorkerInterval)
-	}
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		if cfg.WorkerEnabled {
+			service.RunWorker(ctx, cfg.WorkerInterval)
+		}
+	}()
 	server := &http.Server{
 		Addr: cfg.ListenAddress, Handler: httpapi.New(service, httpapi.Options{APIKey: cfg.APIKey, AllowedOrigins: cfg.CORSAllowedOrigins, DemoPreviews: cfg.Provider == "demo"}, logger),
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
@@ -51,9 +55,11 @@ func main() {
 		}
 	}()
 	<-ctx.Done()
+	stop() // A second signal exits immediately instead of waiting for operations to stop.
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		logger.Error("graceful shutdown", "error", err)
 	}
+	<-workerDone
 }

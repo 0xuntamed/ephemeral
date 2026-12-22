@@ -58,7 +58,7 @@ A destroy request on an environment that is still `PLANNING`, `PROVISIONING`, or
 
 ## Crash recovery
 
-Planning, provisioning, health-check, and destroy operations have an `updated_at` lease. If that lease exceeds `OPERATION_TIMEOUT`, reconciliation marks the environment `ORPHANED` and schedules cleanup. A failed provision returns to `REQUESTED` with exponential backoff until `MAX_PROVISION_ATTEMPTS` is reached, then stays `FAILED` until a manual retry (one further attempt) or cleanup; the intermediate failures are recorded as events and in `last_error`. Destroy failures use the same backoff, capped at 64 seconds, and are retried without a limit on attempts. Errors are truncated to 4,000 characters before persistence, and the latest 100 lifecycle events are retained.
+Planning, provisioning, health-check, and destroy operations have an `updated_at` lease. If it is older than `OPERATION_TIMEOUT` plus the one minute Terraform gets to stop, reconciliation marks the environment `ORPHANED` and schedules cleanup. A failed provision returns to `REQUESTED` with exponential backoff until `MAX_PROVISION_ATTEMPTS` is reached, then stays `FAILED` until a manual retry (one further attempt) or cleanup; the intermediate failures are recorded as events and in `last_error`. Destroy failures use the same backoff, capped at 64 seconds, and are retried without a limit on attempts. Errors are truncated to 4,000 characters before persistence, and the latest 100 lifecycle events are retained.
 
 ## Database schema lifecycle
 

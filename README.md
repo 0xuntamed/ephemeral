@@ -118,7 +118,7 @@ Environment variables override the policy file. [.env.example](.env.example) lis
 2. Copy `terraform/live/backend.hcl.example` to `terraform/live/backend.hcl` and set the bucket and region.
 3. Apply `terraform/platform`, giving it an existing Route 53 zone and a wildcard ACM certificate.
 4. Export the platform outputs as the `TF_VAR_*` values listed in [.env.example](.env.example).
-5. Run the control plane somewhere with the Terraform CLI, AWS credentials and a PostgreSQL registry. The image built from `controller/Dockerfile` includes both binaries and Terraform; this repository does not deploy it for you.
+5. Run the control plane somewhere with the Terraform CLI, AWS credentials and a PostgreSQL registry. The image built from `controller/Dockerfile` includes both binaries and Terraform; this repository does not deploy it for you. Allow it at least two minutes to stop, because it lets a running Terraform finish cleanly before it exits.
 6. Set `PROVIDER=terraform`, `EPHEMERAL_API_KEY`, `DATABASE_URL`, `PREVIEW_DOMAIN` and `TERRAFORM_BACKEND_CONFIG=terraform/live/backend.hcl`.
 7. To give previews their own schemas, set `PREVIEW_DATABASE_URL` and let the control plane reach RDS on port 5432. The platform security group admits only preview tasks by default.
 8. Configure the parameters and credentials used by [jenkins/Jenkinsfile](jenkins/Jenkinsfile). It builds the demo service; point the image stage at your own Dockerfile.
@@ -133,7 +133,7 @@ terraform fmt -check -recursive terraform
 cd dashboard && npm run check && npm run build
 ```
 
-`go test -race ./...` also works where a C compiler is available. On Windows, two tests in `internal/provider` fail because they use a shell script in place of Terraform; run them on Linux, macOS or WSL.
+`go test -race ./...` also works where a C compiler is available. The test that checks Terraform is interrupted rather than killed runs only on Linux and macOS, because Go cannot interrupt a child process on Windows.
 
 ## Documentation
 

@@ -17,7 +17,8 @@
 | Two workers see the same job | Atomic row lock and status check | Only one status claim succeeds |
 | Two environments hash to the same ALB priority | Admission checks every live priority under a lock | Assign the next free priority |
 | State lock contention | S3 native lockfile | Terraform fails without touching state; the operation is retried with backoff |
-| Terraform is killed mid-run (`OPERATION_TIMEOUT`, or the worker is stopped) | Later runs fail to acquire the state lock | Confirm nothing is running, then run `terraform force-unlock` in that workspace with the lock ID from `last_error`. The next retry or cleanup can then proceed |
+| `OPERATION_TIMEOUT` expires, or the control plane is stopped, while Terraform runs | The operation is cancelled | Terraform is interrupted and gets one minute to save its state and release the lock; the control plane waits for it before exiting |
+| Terraform is killed outright (host failure, a container stop timeout that is too short, or any cancellation on Windows) | Later runs fail to acquire the state lock | Confirm nothing is running, then run `terraform force-unlock` in that workspace with the lock ID from `last_error`. The next retry or cleanup can then proceed |
 | Registry unavailable | `/readyz` fails | Load balancer removes the API instance; state remains durable |
 
 ## Deliberate V1 trade-offs
