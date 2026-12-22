@@ -151,3 +151,36 @@ func TestDestroyWaitsForInFlightProvision(t *testing.T) {
 		}
 	}
 }
+
+func TestLeaseOutlastsAnOperationThatIsStillStopping(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newGatedService(t)
+	item, _, err := s.Create(ctx, validCreateInput())
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed := time.Now().UTC()
+	// Another worker process owns the operation, so this service is not running it.
+	if _, err := s.store.Update(ctx, item.ID, func(e *environment.Environment) error {
+		return e.SetStatus(environment.StatusPlanning, "claimed elsewhere", claimed)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	lease := s.config.OperationTimeout + provider.StopGracePeriod
+	for _, check := range []struct {
+		age      time.Duration
+		orphaned bool
+	}{{lease - time.Second, false}, {lease + time.Second, true}} {
+		s.now = func() time.Time { return claimed.Add(check.age) }
+		if err := s.ProcessOnce(ctx); err != nil {
+			t.Fatal(err)
+		}
+		current, err := s.Get(ctx, item.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if orphaned := current.Status != environment.StatusPlanning; orphaned != check.orphaned {
+			t.Errorf("after %s: status = %s, want orphaned = %v", check.age, current.Status, check.orphaned)
+		}
+	}
+}

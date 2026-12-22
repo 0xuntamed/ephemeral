@@ -21,6 +21,10 @@ import (
 
 var safeEnvironmentID = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{2,62}$`)
 
+// StopGracePeriod is how long a cancelled Terraform run may take to stop. Killing it sooner
+// leaves the state lock behind, which blocks every later run in that workspace.
+const StopGracePeriod = time.Minute
+
 type Terraform struct {
 	Binary        string
 	Directory     string
@@ -211,6 +215,8 @@ func (t Terraform) run(ctx context.Context, id string, args ...string) (string, 
 	}
 	commandArgs := append([]string{"-chdir=" + directory}, args...)
 	command := exec.CommandContext(ctx, t.Binary, commandArgs...)
+	command.WaitDelay = StopGracePeriod
+	interruptOnCancel(command)
 	command.Env = append(os.Environ(),
 		"TF_DATA_DIR="+dataDirectory,
 		"TF_IN_AUTOMATION=1",

@@ -338,6 +338,9 @@ func (s *Service) reconcile(ctx context.Context) error {
 		return err
 	}
 	now := s.now().UTC()
+	// The lease must outlast an operation that is still stopping, or another worker process
+	// would start cleanup next to it.
+	lease := s.config.OperationTimeout + provider.StopGracePeriod
 	for _, item := range items {
 		if item.DesiredState == environment.DesiredReady && item.Status != environment.StatusDestroyed && !item.ExpiresAt.After(now) {
 			if _, err := s.RequestDestroy(ctx, item.ID, "TTL expired; cleanup scheduled by reconciler"); err != nil {
@@ -345,9 +348,9 @@ func (s *Service) reconcile(ctx context.Context) error {
 			}
 			continue
 		}
-		if isInFlight(item.Status) && now.Sub(item.UpdatedAt) > s.config.OperationTimeout && !s.isRunning(item.ID) {
+		if isInFlight(item.Status) && now.Sub(item.UpdatedAt) > lease && !s.isRunning(item.ID) {
 			_, err := s.store.Update(ctx, item.ID, func(current *environment.Environment) error {
-				if !isInFlight(current.Status) || now.Sub(current.UpdatedAt) <= s.config.OperationTimeout {
+				if !isInFlight(current.Status) || now.Sub(current.UpdatedAt) <= lease {
 					return errNotCandidate
 				}
 				if err := current.SetStatus(environment.StatusOrphaned, "Operation lease expired; cleanup scheduled", now); err != nil {

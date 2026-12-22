@@ -24,6 +24,7 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	context.AfterFunc(ctx, stop) // A second signal exits immediately instead of waiting for operations to stop.
 	service, repository, err := app.Build(ctx, cfg, logger)
 	if err != nil {
 		logger.Error("initialize worker", "error", err)
