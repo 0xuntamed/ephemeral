@@ -9,19 +9,19 @@
 | CI dies after create | Durable desired state | Worker continues independently |
 | Terraform apply fails | Provider error | Retry with backoff up to `MAX_PROVISION_ATTEMPTS`, then mark `FAILED`, preserve diagnostics, allow retry/cleanup |
 | Partial AWS resources | Terraform workspace state | Destroy from the same workspace |
-| Preview never becomes healthy | Health polling hits operation deadline | Mark `FAILED`; operator can inspect and clean up |
+| Preview never becomes healthy | Health polling hits operation deadline | Counts as a failed attempt: retried like any other, then `FAILED` for an operator to inspect |
 | PR-close webhook is missed | `expires_at` scan | TTL reaper schedules destroy |
 | Worker dies mid-operation | Stale `updated_at` lease | Mark `ORPHANED`, reconcile toward destroyed |
 | Terraform destroy fails | Provider error | `DESTROY_FAILED` with bounded retry backoff |
 | Database schema cleanup fails | SQL error | Treat destroy as failed and retry the complete cleanup |
 | Two workers see the same job | Atomic row lock and status check | Only one status claim succeeds |
-| ALB priority hash collision | Terraform rejects the conflicting rule | Surface failure; production deployments should use a transactional priority allocator |
-| State lock contention | S3 native lockfile | Terraform waits/fails without corrupting state |
+| Two environments hash to the same ALB priority | Admission checks every live priority under a lock | Assign the next free priority |
+| State lock contention | S3 native lockfile | Terraform fails without touching state; the operation is retried with backoff |
+| Terraform is killed mid-run (`OPERATION_TIMEOUT`, or the worker is stopped) | Later runs fail to acquire the state lock | Confirm nothing is running, then run `terraform force-unlock` in that workspace with the lock ID from `last_error`. The next retry or cleanup can then proceed |
 | Registry unavailable | `/readyz` fails | Load balancer removes the API instance; state remains durable |
 
 ## Deliberate V1 trade-offs
 
 - The worker scans the registry instead of using SQS/Redis. PostgreSQL row locking provides correctness at this scale; a durable queue is a straightforward V2 optimization.
 - The reference VPC avoids NAT gateway cost by using public task IPs with security-group ingress restricted to the ALB. Production can use private subnets and VPC endpoints.
-- Listener priorities are deterministic hashes. The collision is safe—it fails rather than routing to the wrong target—but a production control plane should allocate priorities transactionally.
 - The local file store is single-process only. The standalone worker refuses to start without PostgreSQL.

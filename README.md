@@ -1,68 +1,54 @@
 # Ephemera
 
-Ephemera is a self-service control plane that turns a pull request into an isolated, observable, policy-controlled, automatically expiring preview environment.
+Ephemera gives every pull request its own running copy of an application, at its own URL, and removes it when the pull request moves on or its time runs out.
 
-It deliberately keeps Jenkins thin. CI builds and publishes an immutable image, then asks the control plane for an environment. The control plane owns idempotency, lifecycle state, Terraform execution, health checks, retry/backoff, metadata, schema isolation, TTL cleanup, and orphan recovery.
+CI stays thin: it builds an image and asks the control plane for an environment. The control plane does the rest, including Terraform, health checks, retries, quotas and cleanup.
 
 ```mermaid
-flowchart LR
-    GH["GitHub pull request"] --> CI["Jenkins"]
-    CI -->|"image"| ECR["Amazon ECR"]
-    CI -->|"desired environment"| API["Go control plane"]
-    API --> DB[("PostgreSQL registry")]
-    API --> W["Lifecycle workers"]
-    W --> TF["Terraform"]
-    TF --> AWS["Shared AWS platform"]
-    AWS --> PREVIEW["pr.preview.example.com"]
-    REAPER["TTL reconciler"] --> DB
-    DB --> W
+flowchart TB
+    PR["Pull request"] --> CI["Jenkins"]
+    CI -->|"1. push image"| ECR["Amazon ECR"]
+    CI -->|"2. request environment"| CP["Go control plane"]
+    UI["React dashboard"] --> CP
+    CP <--> REG[("Registry")]
+    CP -->|"3. terraform apply"| AWS["ECS service behind a shared ALB"]
+    ECR -->|"image"| AWS
+    AWS --> URL["https://ID.preview.example.com"]
 ```
 
-## What is implemented
+See [Architecture](docs/architecture.md) for the full diagrams and a code map.
 
-- Go REST API and standalone worker with atomic PostgreSQL state or a local JSON store.
-- Idempotency on `repository + PR + commit SHA`; duplicate webhooks return the original environment.
-- Explicit lifecycle: `REQUESTED → PLANNING → PROVISIONING → HEALTH_CHECK → READY → DESTROYING → DESTROYED`.
-- Failure states, bounded retry backoff, operation timeouts, stale-operation recovery, and a periodic TTL reaper.
-- Policy limits for TTL, CPU, memory, owner capacity, repository capacity, and database mode.
-- Demo provisioner with real local preview/health endpoints for safe end-to-end testing.
-- Terraform provisioner with one remote workspace per environment and direct argument execution—no shell interpolation.
-- Shared PostgreSQL schema creation and `DROP SCHEMA ... CASCADE` cleanup when `PREVIEW_DATABASE_URL` is configured.
-- Shared AWS baseline for VPC, ECS Fargate, ALB, wildcard Route53, ECR, RDS, IAM, and CloudWatch.
-- Per-environment Terraform module for ECS service, task definition, target group, host rule, logs, and database configuration.
-- React operations dashboard with polling, search/status filters, lifecycle activity, TTL extension, retry, and cleanup actions.
-- Jenkins multibranch pipeline for test, image publication, provisioning, readiness, smoke testing, and PR-close cleanup.
-- Prometheus text metrics at `/metrics` and structured JSON logs.
+## Features
+
+- **Idempotent requests.** A repeated webhook for the same repository, pull request and commit returns the existing environment.
+- **Automatic cleanup.** Environments expire after a TTL. A newer commit on the same pull request replaces older previews once it is ready.
+- **Recovery.** Failed operations retry with backoff, and work abandoned by a crashed worker is found and cleaned up.
+- **Limits.** Policy covers TTL, CPU, memory, and the number of environments per owner and per repository.
+- **Separate data.** Each preview can get its own PostgreSQL schema, dropped with the preview. Read the [known gap](docs/security.md#trust-boundaries) before storing sensitive data.
+- **Safe local mode.** A demo provider simulates the whole lifecycle without an AWS account.
+- **Operations.** React dashboard, Prometheus metrics at `/metrics` and JSON logs.
 
 ## Quick start
 
-### Docker Compose
+Both options use the demo provider, so neither needs AWS credentials. A new environment is ready in a few seconds, and its preview link opens a simulator page.
 
-Start Docker Desktop, then run:
+### Docker Compose
 
 ```bash
 docker compose up --build
 ```
 
-Open [http://localhost:3000](http://localhost:3000). Compose runs PostgreSQL, the API/embedded worker, and the production dashboard. It uses the safe `demo` provider, so no AWS credentials are needed. A created environment reaches `READY` in a few seconds and its preview link opens a local lifecycle-simulator page.
-
-Stop the stack with:
-
-```bash
-docker compose down
-```
-
-Add `-v` only when you intentionally want to remove the local PostgreSQL and Terraform data volumes.
+Open [http://localhost:3000](http://localhost:3000). Stop the stack with `docker compose down`; add `-v` only if you also want to delete the local database.
 
 ### Without Docker
 
-The API falls back to `data/environments.json` when `DATABASE_URL` is empty:
+You need Go 1.24 or later, and Node.js 20.19+ or 22.12+.
 
 ```bash
 go run ./controller/cmd/api
 ```
 
-In another terminal:
+In a second terminal:
 
 ```bash
 cd dashboard
@@ -70,83 +56,91 @@ npm install
 npm run dev
 ```
 
-Open [http://localhost:5173](http://localhost:5173). Vite proxies API requests to port 8080.
+Open [http://localhost:5173](http://localhost:5173). Environments are stored in `data/environments.json`.
 
-## API example
+## API
 
 ```bash
 curl -X POST http://localhost:8080/api/v1/environments \
   -H 'Content-Type: application/json' \
-  -H 'Idempotency-Key: acme/billing-api:127:a81f2aa9b32c' \
   -d '{
     "repository": "acme/billing-api",
     "branch": "feature/new-checkout",
     "commit_sha": "a81f2aa9b32c",
     "pull_request": 127,
     "owner": "bilal",
-    "image": "demo-service:latest",
-    "ttl": "6h",
-    "resources": {"cpu": 512, "memory": 1024, "database_mode": "shared-schema"},
-    "supersede_previous": true
+    "ttl": "6h"
   }'
 ```
 
-Core endpoints:
-
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/api/v1/environments` | Idempotently request a preview |
-| `GET` | `/api/v1/environments` | List/filter environments |
-| `GET` | `/api/v1/environments/{id}` | Inspect state, events, and resources |
-| `DELETE` | `/api/v1/environments/{id}` | Set desired state to destroyed |
-| `POST` | `/api/v1/environments/{id}/extend` | Extend TTL within the policy ceiling |
+| `POST` | `/api/v1/environments` | Request a preview |
+| `GET` | `/api/v1/environments` | List, filtered by `status`, `repository` or `owner` |
+| `GET` | `/api/v1/environments/{id}` | Inspect state, events and resources |
+| `DELETE` | `/api/v1/environments/{id}` | Schedule destruction |
+| `POST` | `/api/v1/environments/{id}/extend` | Extend the TTL, up to the policy maximum |
 | `POST` | `/api/v1/environments/{id}/retry` | Retry failed provisioning or cleanup |
-| `POST` | `/api/v1/reconcile` | Wake the reconciler |
-| `GET` | `/healthz`, `/readyz`, `/metrics` | Operations endpoints |
+| `POST` | `/api/v1/reconcile` | Wake the worker now |
+| `GET` | `/healthz`, `/readyz`, `/metrics` | Liveness, readiness and metrics |
 
-The full contract is in [docs/openapi.yaml](docs/openapi.yaml).
-
-## Production AWS path
-
-1. Create the versioned and encrypted state bucket with `terraform/bootstrap`.
-2. Copy `terraform/live/backend.hcl.example` to `terraform/live/backend.hcl` and set the bucket/region.
-3. Apply `terraform/platform` with an existing Route53 zone and wildcard ACM certificate.
-4. Export the platform outputs as the `TF_VAR_*` values shown in [.env.example](.env.example).
-5. Set `PROVIDER=terraform`, `TERRAFORM_BACKEND_CONFIG=terraform/live/backend.hcl`, and `PREVIEW_DATABASE_URL`.
-6. Give the controller a narrowly scoped AWS role and use OIDC/workload identity instead of long-lived keys.
-7. Configure the Jenkins credentials and parameters documented in [jenkins/Jenkinsfile](jenkins/Jenkinsfile).
-
-The included platform Terraform is a cost-conscious reference baseline: Fargate tasks use public IPs in public subnets to avoid a NAT gateway. For production, move workloads to private subnets and choose NAT or VPC endpoints according to traffic, security, and cost requirements.
+When `EPHEMERAL_API_KEY` is set, send it as `Authorization: Bearer <key>`. Only `/`, `/healthz`, `/readyz` and the demo preview pages work without it. The [OpenAPI document](docs/openapi.yaml) has every field and response.
 
 ## Configuration
 
-| Variable | Default | Meaning |
-|---|---:|---|
-| `DATABASE_URL` | empty | PostgreSQL control-plane registry; JSON file when empty |
-| `PREVIEW_DATABASE_URL` | empty | Shared application PostgreSQL used for isolated schemas |
-| `PROVIDER` | `demo` | `demo` or `terraform` |
-| `PREVIEW_DOMAIN` | `preview.localhost` | Production wildcard preview domain |
-| `POLICY_FILE` | empty (`/app/policies/environment-policy.yaml` in the image) | YAML policy whose values replace the built-in defaults below; environment variables override it |
-| `DEFAULT_TTL` / `MAX_TTL` | `6h` / `24h` | Lifecycle policy |
-| `DEFAULT_CPU` / `DEFAULT_MEMORY` / `DEFAULT_DATABASE_MODE` | `512` / `1024` / `shared-schema` | Resources for requests that omit them |
-| `MAX_ENVIRONMENTS_PER_USER` | `3` | Active environment quota per owner |
-| `MAX_ENVIRONMENTS_PER_REPO` | `10` | Active environment quota per repository |
-| `WORKER_CONCURRENCY` | `4` | Parallel lifecycle operations |
-| `OPERATION_TIMEOUT` | `20m` | Provision/destroy lease and deadline |
-| `MAX_PROVISION_ATTEMPTS` | `3` | Provisioning attempts, with exponential backoff, before an environment stays `FAILED` |
-| `EPHEMERAL_API_KEY` | empty | Bearer token for API/metrics; required with `PROVIDER=terraform`. The dashboard prompts for it and keeps it in session storage |
-| `CORS_ALLOWED_ORIGINS` | empty | Comma-separated browser origins allowed to call the API cross-origin; the bundled dashboard is same-origin and needs none |
-| `TERRAFORM_BACKEND_CONFIG` | empty | Absolute or relative S3 backend config path |
+Settings are environment variables. The ones you are most likely to change:
 
-See [.env.example](.env.example) for every setting.
+| Variable | Default | Meaning |
+|---|---|---|
+| `PROVIDER` | `demo` | `demo` or `terraform` |
+| `EPHEMERAL_API_KEY` | empty | Bearer token for the API and metrics. Required with `PROVIDER=terraform` |
+| `DATABASE_URL` | empty | PostgreSQL registry; a JSON file is used when empty |
+| `PREVIEW_DATABASE_URL` | empty | PostgreSQL where preview schemas are created; none are created when empty |
+| `PREVIEW_DOMAIN` | `preview.localhost` | Wildcard domain for preview URLs |
+| `POLICY_FILE` | empty | YAML file that replaces the policy defaults below. The Docker image sets it to the bundled [policy](policies/environment-policy.yaml) |
+| `DEFAULT_TTL`, `MAX_TTL` | `6h`, `24h` | Lifetime when none is requested, and the longest allowed |
+| `DEFAULT_CPU`, `MAX_CPU` | `512`, `2048` | Fargate CPU units |
+| `DEFAULT_MEMORY`, `MAX_MEMORY` | `1024`, `4096` | Memory in MiB |
+| `DEFAULT_DATABASE_MODE` | `shared-schema` | `shared-schema` or `none` |
+| `MAX_ENVIRONMENTS_PER_USER` | `3` | Active environments per owner |
+| `MAX_ENVIRONMENTS_PER_REPO` | `10` | Active environments per repository |
+| `RUN_WORKER` | `true` | Run the worker inside the API process |
+| `WORKER_CONCURRENCY` | `4` | Operations one worker process runs at once |
+| `MAX_PROVISION_ATTEMPTS` | `3` | Attempts before an environment stays `FAILED` |
+| `OPERATION_TIMEOUT` | `20m` | Time limit for one provision or destroy attempt |
+| `CORS_ALLOWED_ORIGINS` | empty | Comma-separated origins, needed only for a dashboard hosted on another origin |
+
+Environment variables override the policy file. [.env.example](.env.example) lists every setting; nothing loads that file automatically, so export the values or pass them through your process manager.
+
+## Deploying to AWS
+
+1. Apply `terraform/bootstrap` to create the state bucket.
+2. Copy `terraform/live/backend.hcl.example` to `terraform/live/backend.hcl` and set the bucket and region.
+3. Apply `terraform/platform`, giving it an existing Route 53 zone and a wildcard ACM certificate.
+4. Export the platform outputs as the `TF_VAR_*` values listed in [.env.example](.env.example).
+5. Run the control plane somewhere with the Terraform CLI, AWS credentials and a PostgreSQL registry. The image built from `controller/Dockerfile` includes both binaries and Terraform; this repository does not deploy it for you.
+6. Set `PROVIDER=terraform`, `EPHEMERAL_API_KEY`, `DATABASE_URL`, `PREVIEW_DOMAIN` and `TERRAFORM_BACKEND_CONFIG=terraform/live/backend.hcl`.
+7. To give previews their own schemas, set `PREVIEW_DATABASE_URL` and let the control plane reach RDS on port 5432. The platform security group admits only preview tasks by default.
+8. Configure the parameters and credentials used by [jenkins/Jenkinsfile](jenkins/Jenkinsfile). It builds the demo service; point the image stage at your own Dockerfile.
+
+The platform module favours low cost: tasks use public IPs in public subnets, which avoids a NAT gateway. For production, move them to private subnets with NAT or VPC endpoints. [Security](docs/security.md) lists the IAM roles to separate.
 
 ## Verification
 
 ```bash
-go test ./...
-go test -race ./...
+go vet ./... && go test ./...
 terraform fmt -check -recursive terraform
 cd dashboard && npm run check && npm run build
 ```
 
-More detail: [architecture](docs/architecture.md), [lifecycle](docs/lifecycle.md), [failure modes](docs/failure-modes.md), and [security](docs/security.md).
+`go test -race ./...` also works where a C compiler is available. On Windows, two tests in `internal/provider` fail because they use a shell script in place of Terraform; run them on Linux, macOS or WSL.
+
+## Documentation
+
+| Document | Read it to |
+|---|---|
+| [Architecture](docs/architecture.md) | See how the parts fit together and where the code lives |
+| [Lifecycle](docs/lifecycle.md) | Understand states, retries, expiry and replacement |
+| [Failure modes](docs/failure-modes.md) | Find out what happens when something breaks |
+| [Security](docs/security.md) | Review trust boundaries, roles and known gaps |
+| [OpenAPI](docs/openapi.yaml) | Build a client |

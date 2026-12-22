@@ -7,16 +7,16 @@ stateDiagram-v2
     PLANNING --> PROVISIONING
     PROVISIONING --> HEALTH_CHECK
     HEALTH_CHECK --> READY
-    READY --> DESTROYING: PR close / API / TTL
+    READY --> DESTROYING: API / TTL / newer commit
     REQUESTED --> DESTROYING: cancelled before start
     PLANNING --> FAILED
     PROVISIONING --> FAILED
     HEALTH_CHECK --> FAILED
-    FAILED --> REQUESTED: retry
+    FAILED --> REQUESTED: automatic or manual retry
     FAILED --> DESTROYING: cleanup
     DESTROYING --> DESTROYED
     DESTROYING --> DESTROY_FAILED
-    DESTROY_FAILED --> DESTROYING: bounded retry
+    DESTROY_FAILED --> DESTROYING: retry with backoff
     PLANNING --> ORPHANED: operation timeout
     PROVISIONING --> ORPHANED: operation timeout
     HEALTH_CHECK --> ORPHANED: operation timeout
@@ -25,10 +25,14 @@ stateDiagram-v2
     DESTROYED --> [*]
 ```
 
+The diagram shows the transitions the control plane makes. The model also defines `FAILED_CLEANED`, a terminal status that is treated like `DESTROYED` but that no code currently sets.
+
 ## Desired state
 
 - `READY`: the pull request exists and its TTL is valid.
-- `DESTROYED`: the PR closed, a user requested cleanup, or TTL expired.
+- `DESTROYED`: cleanup was requested through the API, the TTL expired, a newer commit replaced the preview, or an operation was orphaned.
+
+Closing a pull request does not reach the control plane by itself. Something must run the Jenkins pipeline with `PR_ACTION=destroy`, or call `DELETE`; otherwise the TTL removes the preview.
 
 The status describes current reality; desired state describes the target. Cleanup requests therefore remain recoverable even if the webhook sender or API client disappears immediately afterward.
 
@@ -54,8 +58,8 @@ A destroy request on an environment that is still `PLANNING`, `PROVISIONING`, or
 
 ## Crash recovery
 
-Planning, provisioning, health-check, and destroy operations have an `updated_at` lease. If that lease exceeds `OPERATION_TIMEOUT`, reconciliation marks the environment `ORPHANED` and schedules cleanup. A failed provision returns to `REQUESTED` with exponential backoff until `MAX_PROVISION_ATTEMPTS` is reached, then stays `FAILED` for a manual retry or cleanup; the intermediate failures are recorded as events and in `last_error`. Destroy failures use the same backoff, capped at 64 seconds. Errors are truncated to 4,000 characters before persistence, and the latest 100 lifecycle events are retained.
+Planning, provisioning, health-check, and destroy operations have an `updated_at` lease. If that lease exceeds `OPERATION_TIMEOUT`, reconciliation marks the environment `ORPHANED` and schedules cleanup. A failed provision returns to `REQUESTED` with exponential backoff until `MAX_PROVISION_ATTEMPTS` is reached, then stays `FAILED` until a manual retry (one further attempt) or cleanup; the intermediate failures are recorded as events and in `last_error`. Destroy failures use the same backoff, capped at 64 seconds, and are retried without a limit on attempts. Errors are truncated to 4,000 characters before persistence, and the latest 100 lifecycle events are retained.
 
 ## Database schema lifecycle
 
-When `database_mode=shared-schema` and `PREVIEW_DATABASE_URL` is configured, the provider wrapper creates the validated schema before workload provisioning. If provisioning fails, it makes a bounded best-effort cleanup. Normal destruction removes the workload first and then drops the schema with `CASCADE`; a schema cleanup error moves the whole operation into the retryable cleanup path.
+When `database_mode=shared-schema` and `PREVIEW_DATABASE_URL` is configured, the provider wrapper creates the validated schema before workload provisioning. If provisioning fails, it makes a bounded best-effort cleanup. Without `PREVIEW_DATABASE_URL` the schema name is still recorded and passed to the task as `DB_SCHEMA`, but no schema is created. Normal destruction removes the workload first and then drops the schema with `CASCADE`; a schema cleanup error moves the whole operation into the retryable cleanup path.
